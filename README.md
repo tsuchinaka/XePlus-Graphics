@@ -2,8 +2,24 @@
 
 [日本語](README_ja.md)
 
-Signed graphics drivers and a macOS installer for [WhateverXe](https://github.com/b00t0x/WhateverXe). The package installs under `/Library` and rebuilds AuxKC without patching System files or snapshots.
-Use the latest WEX and Graphics releases together. See [WEX](https://github.com/b00t0x/WhateverXe) for supported GPUs, configuration and known issues, and [CHANGELOG](CHANGELOG.md) for package changes.
+> [!WARNING]
+> **Fork scope notice:** This fork ([`tsuchinaka/WhateverXe-Graphics`](https://github.com/tsuchinaka/WhateverXe-Graphics), based on upstream [`b00t0x/WhateverXe-Graphics`](https://github.com/b00t0x/WhateverXe-Graphics) `v0.4.6`) and its UHD G4 validation contract have **only been tested on an Intel Tiger Lake-U UHD Graphics G4 (`8086:9A78`, rev `0x01` B0 stepping, Core i3-1115G4) in an HP 240 G8** running macOS 15.8.3 Sequoia alongside [`tsuchinaka/WhateverXe`](https://github.com/tsuchinaka/WhateverXe). Other hardware, steppings, and macOS versions have not been tested on this fork — use upstream [`b00t0x/WhateverXe-Graphics`](https://github.com/b00t0x/WhateverXe-Graphics) if you are on different hardware.
+
+Signed graphics drivers and a macOS installer for [WhateverXe](https://github.com/tsuchinaka/WhateverXe) (upstream: [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe)). The package installs under `/Library` and rebuilds AuxKC without patching System files or snapshots.
+Use matching WEX and Graphics versions together. See [WEX](https://github.com/tsuchinaka/WhateverXe) for fork changes, supported GPUs, configuration and known issues, and [CHANGELOG](CHANGELOG.md) for upstream package changes.
+
+## Fork changes & findings (HP 240 G8 — Tiger Lake UHD Graphics G4 `8086:9A78` rev `0x01`)
+
+All checked-in signed payloads from upstream `v0.4.6` (`85767ab`) remain **completely untouched** (no binary patching or re-signing of Apple/upstream bundles or `libigc-tgl.dylib`). This fork adds:
+
+- **UHD G4 (`8086:9A78`) capability contract & verification tests:** [`tools/g4_caps.json`](tools/g4_caps.json), [`tools/test_g4_caps.py`](tools/test_g4_caps.py), and documentation in [`docs/SOURCES.md`](docs/SOURCES.md) encoding the Tiger Lake PRM Vol. 4 shape (`1 slice, 3 DSS, 6 native subslices, 48 EU, 6 L3 banks, 384 KiB URB, 2880 KiB L3`) and verifying that the signed payloads stay aligned with the kernel-side caps in [`tsuchinaka/WhateverXe`](https://github.com/tsuchinaka/WhateverXe).
+
+### Live findings on HP 240 G8 (`i3-1115G4`, `8086:9A78` rev `0x01`, macOS 15.8.3)
+
+- **Compiler & Metal driver caps:** Disassembly of `AppleIntelTGLGraphicsMTLDriver` (`initializeDevice:sharedRef:`) confirmed `48 EU`, `336` threads (`48 × 7`), `1 slice`, `6 subslices`, and `6 L3 banks` already propagate cleanly from kernel `getGPUInfo()` into `libigc-tgl` and `hwCLCaps`.
+- **Confirmed architectural limits / non-bugs:** Per-stage thread caps (`546 / 336 / 546 / 336`) match Gen12 LP hardware limits (`GFX12_MAX_THREADS`), and `"Intel(R) TGL Unknown"` (`0x21d28`) is purely cosmetic and does not disable Metal or compiler features.
+- **Shader compilation latency:** On this 2-core CPU, uncached Metal pipeline compilation takes ~0.85–1.5 s per new shader (`makeLibrary` ~250–630 ms + `makeRenderPSO` ~590–870 ms across the Sequoia Metal frontend → `XeCompilerAdapter` `_xe_air_lock` → Big Sur `libigc-tgl`), whereas cached pipelines load in **~0.7 ms** (`0.2 ms + 0.5 ms`). In emulators like Dolphin (Metal), enabling Hybrid Ubershaders + Compile Shaders Before Starting + 1–2 compiler threads eliminates runtime stutter.
+- **Verified live workloads (`0.4.6` + `WhateverXe 0.8.7` fork):** Metal 3D/Compute (**234.3 FPS** 1080p 25-tap shader, **537.1 GFLOPS** FP32 FMA, `3072 MB` working set with `framebuffer-unifiedmem`), CoreImage (`0.41 ms/frame` 1080p blur+color), VideoToolbox H.264 1080p HW encode (**47.8–57.0 FPS**), H.264 1080p HW decode (**308–667 FPS**), and HEVC HW decode (`True`) with `0` `.gpuRestart`.
 
 ## Requirements
 
