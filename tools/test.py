@@ -19,6 +19,7 @@ parser.add_argument('--native-history', action='store_true',
                     help='execute historical x86_64 dispatch/URB regressions; requires clang and native x86_64 or Rosetta')
 args = parser.parse_args()
 test_rejection()
+subprocess.run([sys.executable, str(Path(__file__).with_name('test_g4_caps.py'))], check=True)
 subprocess.run([sys.executable, str(Path(__file__).with_name('test_uninstall.py'))], check=True)
 subprocess.run([sys.executable, str(Path(__file__).with_name('test_dependencies.py'))], check=True)
 subprocess.run([sys.executable, str(Path(__file__).with_name('test_metal_provenance.py'))], check=True)

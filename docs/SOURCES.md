@@ -56,6 +56,13 @@ these additions do not alter shader, URB or codec behavior. The signed file
 hashes and accepted ID set are recorded under `userspace_admission` in the
 provenance file and checked before package validation.
 
+`9A78` is Tiger Lake G4: 48 EU, 3 DSS, 6 native subslices and 6 L3 banks.
+It must not be compiled as the 9A49 donor, whose layout is 8 L3 banks.
+WhateverXe publishes that shape in `WEXG4CompilerCaps` and installs the 6-bank
+URB store that IGC and the Metal allocator read from kernel hwInfo. The signed
+`libigc-tgl` backend is not rewritten; `tools/g4_caps.json` is the checked
+contract for that population.
+
 The imported assets preserve the established Data paths and OS-specific ABI
 adaptations. The builder never rewrites them or chooses hardware/connector paths.
 

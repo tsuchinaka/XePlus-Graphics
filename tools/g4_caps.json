@@ -1,0 +1,13 @@
+{
+  "device_id": "9a78",
+  "name": "Tiger Lake UHD Graphics G4",
+  "eus": 48,
+  "dss": 3,
+  "native_subslices": 6,
+  "l3_banks": 6,
+  "urb_kib": 384,
+  "platform_id": "0x9A780000",
+  "donor_platform_id": "0x9A490000",
+  "donor_l3_banks": 8,
+  "note": "IGC consumes the kernel hwInfo URB-bank store and WEXG4CompilerCaps. Do not select the 8-bank 9A49 donor layout for this ID. The signed Apple compiler backend is not rewritten."
+}
