@@ -10,7 +10,7 @@ MoltenVK 1.2.8+ enables `dynamicAttributeStride` whenever `mvkOSVersion() >= 14.
 
 - `wxeg4_mtl_compat.m` compiles with `-fno-objc-arc -O3` and links `-Wl,-reexport_library` against `@loader_path/impostor_orig.dylib` so the untouched upstream `impostor.dylib` from `WhateverXe-Graphics` continues handling `BinaryArchive` compatibility and descriptor placement.
 - At load time, it validates type encodings and overrides `_MTLDevice.supportsDynamicAttributeStride -> NO` plus the 8 `attributeStride:` methods on `MTLIGAccelRenderCommandEncoder` / `MTLIGAccelComputeCommandEncoder`, caching `Class` pointers atomically and tail-calling native `IMP`s directly (zero ARC retain/release or string comparisons on the hot path).
-- When using `tsuchinaka/WhateverXe` (`commit dfb093a`+), `"impostor_orig.dylib"` and `"CS"` are allowlisted in `kern_xe_data_policy.hpp` so Safari `WebKit.GPU` WebGL loads the bundle cleanly.
+- When using [`tsuchinaka/XePlus`](https://github.com/tsuchinaka/XePlus) (`commit dfb093a`+), `"impostor_orig.dylib"` and `"CS"` are allowlisted in `kern_xe_data_policy.hpp` so Safari `WebKit.GPU` WebGL loads the bundle cleanly.
 
 ## Build, Sign & Install
 
