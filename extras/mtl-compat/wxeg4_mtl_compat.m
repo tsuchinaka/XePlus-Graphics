@@ -1,0 +1,296 @@
+// WXEG4 Metal 14+ / MoltenVK compatibility shim for legacy Intel TGL Metal driver (16.0.32).
+// Loaded as a re-exporting wrapper around original impostor_orig.dylib inside
+// AppleIntelTGLGraphicsMTLDriver.bundle.
+//
+// Hot-path optimization:
+//   Caches MTLIGAccel* Class pointers and direct native IMPs once on first sight
+//   so every render/compute buffer bind reduces to a single Class pointer compare
+//   and direct C function-pointer tail call (no class_getName, no strncmp, no
+//   secondary objc_msgSend).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <string.h>
+
+typedef void (*SetBufFn)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger);
+typedef void (*SetOffFn)(id, SEL, NSUInteger, NSUInteger);
+typedef void (*SetBytesFn)(id, SEL, const void *, NSUInteger, NSUInteger);
+typedef void (*SetBufsFn)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, NSRange);
+
+static BOOL (*orig_supportsDynamicAttributeStride)(id, SEL) = NULL;
+
+static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setVertexBufferOffset)(id, SEL, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setVertexBytes)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setVertexBuffers)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, const NSUInteger *, NSRange) = NULL;
+
+static void (*orig_setComputeBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setComputeBufferOffset)(id, SEL, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setComputeBytes)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_setComputeBuffers)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, const NSUInteger *, NSRange) = NULL;
+
+// Cached fast-path class pointers (as uintptr_t), selectors, and direct native IMPs.
+static uintptr_t gDeviceCls = 0;
+static uintptr_t gRenderEncCls = 0;
+static uintptr_t gComputeEncCls = 0;
+
+static SEL gSelSetVertexBuffer = NULL;
+static SEL gSelSetVertexBufferOffset = NULL;
+static SEL gSelSetVertexBytes = NULL;
+static SEL gSelSetVertexBuffers = NULL;
+static SetBufFn   gImpSetVertexBuffer = NULL;
+static SetOffFn   gImpSetVertexBufferOffset = NULL;
+static SetBytesFn gImpSetVertexBytes = NULL;
+static SetBufsFn  gImpSetVertexBuffers = NULL;
+
+static SEL gSelSetComputeBuffer = NULL;
+static SEL gSelSetComputeBufferOffset = NULL;
+static SEL gSelSetComputeBytes = NULL;
+static SEL gSelSetComputeBuffers = NULL;
+static SetBufFn   gImpSetComputeBuffer = NULL;
+static SetOffFn   gImpSetComputeBufferOffset = NULL;
+static SetBytesFn gImpSetComputeBytes = NULL;
+static SetBufsFn  gImpSetComputeBuffers = NULL;
+
+static inline BOOL isLegacyIntelMetalClass(Class cls) {
+    if (!cls) return NO;
+    const char *name = class_getName(cls);
+    return name != NULL && strncmp(name, "MTLIGAccel", 10) == 0;
+}
+
+static __attribute__((noinline)) void cacheRenderEncoderClass(Class cls) {
+    if (!isLegacyIntelMetalClass(cls)) return;
+    SetBufFn   f0 = (SetBufFn)class_getMethodImplementation(cls, gSelSetVertexBuffer);
+    SetOffFn   f1 = (SetOffFn)class_getMethodImplementation(cls, gSelSetVertexBufferOffset);
+    SetBytesFn f2 = (SetBytesFn)class_getMethodImplementation(cls, gSelSetVertexBytes);
+    SetBufsFn  f3 = (SetBufsFn)class_getMethodImplementation(cls, gSelSetVertexBuffers);
+    __atomic_store_n(&gImpSetVertexBuffer, f0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetVertexBufferOffset, f1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetVertexBytes, f2, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetVertexBuffers, f3, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRenderEncCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+}
+
+static __attribute__((noinline)) void cacheComputeEncoderClass(Class cls) {
+    if (!isLegacyIntelMetalClass(cls)) return;
+    SetBufFn   f0 = (SetBufFn)class_getMethodImplementation(cls, gSelSetComputeBuffer);
+    SetOffFn   f1 = (SetOffFn)class_getMethodImplementation(cls, gSelSetComputeBufferOffset);
+    SetBytesFn f2 = (SetBytesFn)class_getMethodImplementation(cls, gSelSetComputeBytes);
+    SetBufsFn  f3 = (SetBufsFn)class_getMethodImplementation(cls, gSelSetComputeBuffers);
+    __atomic_store_n(&gImpSetComputeBuffer, f0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetComputeBufferOffset, f1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetComputeBytes, f2, __ATOMIC_RELAXED);
+    __atomic_store_n(&gImpSetComputeBuffers, f3, __ATOMIC_RELAXED);
+    __atomic_store_n(&gComputeEncCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+}
+
+static BOOL wxeg4_supportsDynamicAttributeStride(id self, SEL _cmd) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gDeviceCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) return NO;
+    if (isLegacyIntelMetalClass(cls)) {
+        __atomic_store_n(&gDeviceCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+        return NO;
+    }
+    return orig_supportsDynamicAttributeStride ? orig_supportsDynamicAttributeStride(self, _cmd) : NO;
+}
+
+// --- Render command encoder attributeStride: direct-IMP fast path ---
+
+static void wxeg4_setVertexBufferOffsetStrideIndex(
+    id self, SEL _cmd, id<MTLBuffer> buf, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gRenderEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetVertexBuffer(self, gSelSetVertexBuffer, buf, offset, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheRenderEncoderClass(cls);
+        ((SetBufFn)objc_msgSend)(self, gSelSetVertexBuffer, buf, offset, index);
+        return;
+    }
+    if (orig_setVertexBuffer) orig_setVertexBuffer(self, _cmd, buf, offset, stride, index);
+}
+
+static void wxeg4_setVertexBufferOffsetOnlyStrideIndex(
+    id self, SEL _cmd, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gRenderEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetVertexBufferOffset(self, gSelSetVertexBufferOffset, offset, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheRenderEncoderClass(cls);
+        ((SetOffFn)objc_msgSend)(self, gSelSetVertexBufferOffset, offset, index);
+        return;
+    }
+    if (orig_setVertexBufferOffset) orig_setVertexBufferOffset(self, _cmd, offset, stride, index);
+}
+
+static void wxeg4_setVertexBytesLengthStrideIndex(
+    id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gRenderEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetVertexBytes(self, gSelSetVertexBytes, bytes, length, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheRenderEncoderClass(cls);
+        ((SetBytesFn)objc_msgSend)(self, gSelSetVertexBytes, bytes, length, index);
+        return;
+    }
+    if (orig_setVertexBytes) orig_setVertexBytes(self, _cmd, bytes, length, stride, index);
+}
+
+static void wxeg4_setVertexBuffersOffsetsStridesRange(
+    id self, SEL _cmd, const id<MTLBuffer> *buffers, const NSUInteger *offsets,
+    const NSUInteger *strides, NSRange range) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gRenderEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetVertexBuffers(self, gSelSetVertexBuffers, buffers, offsets, range);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheRenderEncoderClass(cls);
+        ((SetBufsFn)objc_msgSend)(self, gSelSetVertexBuffers, buffers, offsets, range);
+        return;
+    }
+    if (orig_setVertexBuffers) orig_setVertexBuffers(self, _cmd, buffers, offsets, strides, range);
+}
+
+// --- Compute command encoder attributeStride: direct-IMP fast path ---
+
+static void wxeg4_setComputeBufferOffsetStrideIndex(
+    id self, SEL _cmd, id<MTLBuffer> buf, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gComputeEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetComputeBuffer(self, gSelSetComputeBuffer, buf, offset, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheComputeEncoderClass(cls);
+        ((SetBufFn)objc_msgSend)(self, gSelSetComputeBuffer, buf, offset, index);
+        return;
+    }
+    if (orig_setComputeBuffer) orig_setComputeBuffer(self, _cmd, buf, offset, stride, index);
+}
+
+static void wxeg4_setComputeBufferOffsetOnlyStrideIndex(
+    id self, SEL _cmd, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gComputeEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetComputeBufferOffset(self, gSelSetComputeBufferOffset, offset, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheComputeEncoderClass(cls);
+        ((SetOffFn)objc_msgSend)(self, gSelSetComputeBufferOffset, offset, index);
+        return;
+    }
+    if (orig_setComputeBufferOffset) orig_setComputeBufferOffset(self, _cmd, offset, stride, index);
+}
+
+static void wxeg4_setComputeBytesLengthStrideIndex(
+    id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger stride, NSUInteger index) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gComputeEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetComputeBytes(self, gSelSetComputeBytes, bytes, length, index);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheComputeEncoderClass(cls);
+        ((SetBytesFn)objc_msgSend)(self, gSelSetComputeBytes, bytes, length, index);
+        return;
+    }
+    if (orig_setComputeBytes) orig_setComputeBytes(self, _cmd, bytes, length, stride, index);
+}
+
+static void wxeg4_setComputeBuffersOffsetsStridesRange(
+    id self, SEL _cmd, const id<MTLBuffer> *buffers, const NSUInteger *offsets,
+    const NSUInteger *strides, NSRange range) {
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gComputeEncCls, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) {
+        gImpSetComputeBuffers(self, gSelSetComputeBuffers, buffers, offsets, range);
+        return;
+    }
+    if (isLegacyIntelMetalClass(cls)) {
+        cacheComputeEncoderClass(cls);
+        ((SetBufsFn)objc_msgSend)(self, gSelSetComputeBuffers, buffers, offsets, range);
+        return;
+    }
+    if (orig_setComputeBuffers) orig_setComputeBuffers(self, _cmd, buffers, offsets, strides, range);
+}
+
+static IMP swizzleIfMatching(Class cls, SEL sel, const char *expectedEncoding, IMP replacement) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc) return NULL;
+    if (expectedEncoding && strcmp(enc, expectedEncoding) != 0) {
+        return NULL;
+    }
+    return method_setImplementation(m, replacement);
+}
+
+__attribute__((constructor))
+static void wxeg4_install_mtl_compat(void) {
+    gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
+    gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
+    gSelSetVertexBytes        = @selector(setVertexBytes:length:atIndex:);
+    gSelSetVertexBuffers      = @selector(setVertexBuffers:offsets:withRange:);
+    gSelSetComputeBuffer      = @selector(setBuffer:offset:atIndex:);
+    gSelSetComputeBufferOffset = @selector(setBufferOffset:atIndex:);
+    gSelSetComputeBytes       = @selector(setBytes:length:atIndex:);
+    gSelSetComputeBuffers     = @selector(setBuffers:offsets:withRange:);
+
+    Class devCls = objc_getClass("_MTLDevice");
+    if (devCls) {
+        Method m = class_getInstanceMethod(devCls, sel_registerName("supportsDynamicAttributeStride"));
+        if (m) {
+            const char *enc = method_getTypeEncoding(m);
+            if (enc && (strcmp(enc, "B16@0:8") == 0 || strcmp(enc, "c16@0:8") == 0)) {
+                orig_supportsDynamicAttributeStride =
+                    (BOOL (*)(id, SEL))method_setImplementation(m, (IMP)wxeg4_supportsDynamicAttributeStride);
+            }
+        }
+    }
+
+    Class encCls = objc_getClass("_MTLCommandEncoder");
+    if (!encCls) return;
+
+    orig_setVertexBuffer = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setVertexBuffer:offset:attributeStride:atIndex:),
+                          "v48@0:8@16Q24Q32Q40", (IMP)wxeg4_setVertexBufferOffsetStrideIndex);
+    orig_setVertexBufferOffset = (void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setVertexBufferOffset:attributeStride:atIndex:),
+                          "v40@0:8Q16Q24Q32", (IMP)wxeg4_setVertexBufferOffsetOnlyStrideIndex);
+    orig_setVertexBytes = (void (*)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setVertexBytes:length:attributeStride:atIndex:),
+                          "v48@0:8r^v16Q24Q32Q40", (IMP)wxeg4_setVertexBytesLengthStrideIndex);
+    orig_setVertexBuffers = (void (*)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, const NSUInteger *, NSRange))
+        swizzleIfMatching(encCls, @selector(setVertexBuffers:offsets:attributeStrides:withRange:),
+                          "v56@0:8r^@16r^Q24r^Q32{_NSRange=QQ}40", (IMP)wxeg4_setVertexBuffersOffsetsStridesRange);
+
+    orig_setComputeBuffer = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setBuffer:offset:attributeStride:atIndex:),
+                          "v48@0:8@16Q24Q32Q40", (IMP)wxeg4_setComputeBufferOffsetStrideIndex);
+    orig_setComputeBufferOffset = (void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setBufferOffset:attributeStride:atIndex:),
+                          "v40@0:8Q16Q24Q32", (IMP)wxeg4_setComputeBufferOffsetOnlyStrideIndex);
+    orig_setComputeBytes = (void (*)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger))
+        swizzleIfMatching(encCls, @selector(setBytes:length:attributeStride:atIndex:),
+                          "v48@0:8r^v16Q24Q32Q40", (IMP)wxeg4_setComputeBytesLengthStrideIndex);
+    orig_setComputeBuffers = (void (*)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, const NSUInteger *, NSRange))
+        swizzleIfMatching(encCls, @selector(setBuffers:offsets:attributeStrides:withRange:),
+                          "v56@0:8r^@16r^Q24r^Q32{_NSRange=QQ}40", (IMP)wxeg4_setComputeBuffersOffsetsStridesRange);
+}
