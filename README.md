@@ -6,12 +6,12 @@ Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus), fork
 
 > Fork additions have only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01`, macOS 15.8.3 Sequoia). All checked-in signed payloads from upstream `v0.4.6` are untouched. If you are on different hardware, use upstream [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics).
 
-[日本語 (upstream)](README_ja.md) · [CHANGELOG](CHANGELOG.md) · [Sources & signing](docs/SOURCES.md)
+[CHANGELOG](CHANGELOG.md) · [Sources & signing](docs/SOURCES.md)
 
 ## What's different from upstream
 
 - **UHD G4 (`9A78`) caps contract:** [`tools/g4_caps.json`](tools/g4_caps.json) and [`tools/test_g4_caps.py`](tools/test_g4_caps.py) verify the 48 EU / 6-bank / 2880 KiB L3 / 384 KiB URB shape against the signed payloads.
-- **Optional Metal 14+ / Vulkan (MoltenVK) shim:** [`extras/mtl-compat/`](extras/mtl-compat/README.md) contains a zero-ARC wrapper (`wxeg4_mtl_compat.m`) that re-exports the stock `impostor.dylib` as `impostor_orig.dylib` and implements the 8 macOS 14 `attributeStride:` selectors missing from Big Sur's `AppleIntelTGLGraphicsMTLDriver` (`16.0.32`), fixing MoltenVK 1.2.8+ crashes on Sequoia. No private keys or pre-signed binaries are committed — see [`extras/mtl-compat/README.md`](extras/mtl-compat/README.md) to build and sign it with your own `AMFIAnchor` CA.
+- **Optional Metal 14+ / Vulkan (MoltenVK) shim:** [`extras/mtl-compat/`](extras/mtl-compat/README.md) contains a zero-ARC wrapper (`wxeg4_mtl_compat.m`) that re-exports the stock `impostor.dylib` as `impostor_orig.dylib`, implements the 8 macOS 14 `attributeStride:` selectors missing from Big Sur's `AppleIntelTGLGraphicsMTLDriver` (`16.0.32`), resolves the real IORegistry GPU name instead of `Intel(R) TGL Unknown`, and sanitizes `MTLComputePipelineDescriptor` hints rejected by `XeCompilerAdapter`. No private keys or pre-signed binaries are committed. See [`extras/mtl-compat/README.md`](extras/mtl-compat/README.md) to build and sign it with your own `AMFIAnchor` CA.
 
 ## Requirements & install
 
