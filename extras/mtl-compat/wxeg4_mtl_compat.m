@@ -14,6 +14,7 @@
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <stdlib.h>
 #import <string.h>
 
 typedef void (*SetBufFn)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger);
@@ -23,6 +24,8 @@ typedef void (*SetBufsFn)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, NS
 
 static BOOL (*orig_supportsDynamicAttributeStride)(id, SEL) = NULL;
 static NSString *(*orig_deviceName)(id, SEL) = NULL;
+static id (*orig_newComputePSO)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **) = NULL;
+static void (*orig_newComputePSOAsync)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, id) = NULL;
 static NSString *gResolvedDeviceName = nil;
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -146,6 +149,43 @@ static NSString *resolveIntelDeviceName(id dev) {
         }
     }
     return resolved ? resolved : [@"Intel(R) Xe Graphics" copy];
+}
+
+static MTLComputePipelineDescriptor *sanitizeComputeDesc(id dev, MTLComputePipelineDescriptor *desc, BOOL *didCopy) {
+    *didCopy = NO;
+    if (!desc) return nil;
+    Class cls = object_getClass(dev);
+    uintptr_t cached = __atomic_load_n(&gDeviceCls, __ATOMIC_ACQUIRE);
+    BOOL isIntel = (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) || isLegacyIntelMetalClass(cls);
+    if (!isIntel) return desc;
+    if (cached == 0) __atomic_store_n(&gDeviceCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+    if (desc.maxTotalThreadsPerThreadgroup == 0 && !desc.supportIndirectCommandBuffers) return desc;
+    MTLComputePipelineDescriptor *copy = [desc copy];
+    if (!copy) return desc;
+    copy.maxTotalThreadsPerThreadgroup = 0;
+    copy.supportIndirectCommandBuffers = NO;
+    *didCopy = YES;
+    return copy;
+}
+
+static id wxeg4_newComputePSO(
+    id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
+    MTLAutoreleasedComputePipelineReflection *refl, NSError **err) {
+    if (!orig_newComputePSO) return nil;
+    BOOL copied = NO;
+    MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
+    id res = orig_newComputePSO(self, _cmd, useDesc, opts, refl, err);
+    if (copied) [useDesc release];
+    return res;
+}
+
+static void wxeg4_newComputePSOAsync(
+    id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, id handler) {
+    if (!orig_newComputePSOAsync) return;
+    BOOL copied = NO;
+    MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
+    orig_newComputePSOAsync(self, _cmd, useDesc, opts, handler);
+    if (copied) [useDesc release];
 }
 
 static NSString *wxeg4_deviceName(id self, SEL _cmd) {
@@ -332,7 +372,18 @@ static void wxeg4_install_mtl_compat(void) {
         }
         orig_deviceName = (NSString *(*)(id, SEL))
             swizzleIfMatching(devCls, @selector(name), "@16@0:8", (IMP)wxeg4_deviceName);
+        orig_newComputePSO = (id (*)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **))
+            swizzleIfMatching(devCls, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:),
+                              "@48@0:8@16Q24^@32^@40", (IMP)wxeg4_newComputePSO);
+        orig_newComputePSOAsync = (void (*)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, id))
+            swizzleIfMatching(devCls, @selector(newComputePipelineStateWithDescriptor:options:completionHandler:),
+                              "v40@0:8@16Q24@?32", (IMP)wxeg4_newComputePSOAsync);
     }
+
+    // Default MoltenVK Argument Buffers OFF on legacy TGL 16.0.32 (avoids
+    // RetroArch MoltenVK 1.3.0 encodeMetalArgumentBuffer SIGSEGV and Minecraft
+    // 26.3 2D descriptor corruption) while respecting explicit user overrides.
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
 
     Class encCls = objc_getClass("_MTLCommandEncoder");
     if (!encCls) return;

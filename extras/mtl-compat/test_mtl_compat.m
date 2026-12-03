@@ -66,7 +66,11 @@ int main(void) {
             NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint *out [[buffer(0)]], constant uint *in0 [[buffer(1)]], device uint *in1 [[buffer(2)]], device uint *in2 [[buffer(3)]], uint i [[thread_position_in_grid]]) { if (i == 0) out[0] = in0[0] + in1[0] + in2[0]; }";
             id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
             id<MTLFunction> fn = [lib newFunctionWithName:@"k"];
-            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+            MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+            cpd.computeFunction = fn;
+            cpd.maxTotalThreadsPerThreadgroup = 256;
+            cpd.supportIndirectCommandBuffers = YES;
+            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:&err];
             if (!pso) {
                 fprintf(stderr, "FAIL: compute PSO err=%s\n", err.localizedDescription.UTF8String);
                 return 4;
