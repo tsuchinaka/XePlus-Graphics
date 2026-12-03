@@ -1,5 +1,5 @@
 #!/bin/bash
-# Standalone cleanup for all WhateverXe Graphics releases. Run with sudo.
+# Standalone cleanup for all XePlus Graphics / WhateverXe Graphics releases. Run with sudo.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 [ "$EUID" -eq 0 ] || { echo 'Run with sudo.' >&2; exit 1; }
@@ -9,7 +9,7 @@ update_auxkc() {
     major=$(/usr/bin/sw_vers -productVersion)
     major=${major%%.*}
     /bin/mkdir -p /Library/KernelCollections
-    work=$(/usr/bin/mktemp -d /Library/KernelCollections/.WhateverXe.XXXXXX)
+    work=$(/usr/bin/mktemp -d /Library/KernelCollections/.XePlus.XXXXXX)
     trap "/bin/rm -rf -- '$work'" EXIT
     local args=(create -n aux -x -z -V release -r /Library/Extensions)
     if [ "$major" -ge 13 ]; then args+=(--allow-missing-kdk); fi
@@ -26,7 +26,7 @@ update_auxkc() {
     trap - EXIT
 }
 
-# Remove the components distributed by WhateverXe Graphics.
+# Remove the components distributed by XePlus Graphics.
 for name in AppleIntelTGLCompat AppleIntelTGLGraphics AppleIntelTGLGraphicsFramebuffer; do
     /bin/rm -rf "/Library/Extensions/$name.kext"
 done
@@ -40,10 +40,12 @@ if [ -f "$feature" ] && /usr/libexec/PlistBuddy -c 'Print :AllowOnePassMetalScal
     /usr/libexec/PlistBuddy -c 'Delete :AllowOnePassMetalScaling:Enabled' "$feature"
 fi
 update_auxkc
-for component in Common BigSur Monterey Ventura Sonoma Sequoia Tahoe AutoGraphics; do
-    id="org.b00t0x.WhateverXe.$component"
-    if /usr/sbin/pkgutil --pkg-info "$id" >/dev/null 2>&1; then
-        /usr/sbin/pkgutil --forget "$id"
-    fi
+for prefix in com.tsuchinaka.XePlus org.b00t0x.WhateverXe; do
+    for component in Common BigSur Monterey Ventura Sonoma Sequoia Tahoe AutoGraphics; do
+        id="$prefix.$component"
+        if /usr/sbin/pkgutil --pkg-info "$id" >/dev/null 2>&1; then
+            /usr/sbin/pkgutil --forget "$id"
+        fi
+    done
 done
-echo 'WhateverXe graphics removed. Restart macOS.'
+echo 'XePlus graphics removed. Restart macOS.'

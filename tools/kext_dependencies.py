@@ -2,19 +2,19 @@
 import plistlib
 import re
 
-WEX = 'org.b00t0x.WhateverXe'
+WEX_IDS = {'org.b00t0x.WhateverXe', 'com.tsuchinaka.XePlus'}
 COMPAT = 'org.b00t0x.AppleIntelTGLCompat'
 
 
 def check_startup_dependencies(plists, label):
     providers = {info['CFBundleIdentifier']: info for path in plists
                  for info in [plistlib.loads(path.read_bytes())]}
-    if WEX in providers:
-        raise ValueError(f'{label}: WEX belongs in OpenCore, not the Graphics package')
+    if WEX_IDS & providers.keys():
+        raise ValueError(f'{label}: XePlus/WEX belongs in OpenCore, not the Graphics package')
     if COMPAT not in providers:
         raise ValueError(f'{label}: missing Compat startup gate')
-    if WEX in providers[COMPAT].get('OSBundleLibraries', {}):
-        raise ValueError(f'{label}: Compat must use runtime WEX activation, not an EFI-only AuxKC dependency')
+    if WEX_IDS & providers[COMPAT].get('OSBundleLibraries', {}).keys():
+        raise ValueError(f'{label}: Compat must use runtime XePlus/WEX activation, not an EFI-only AuxKC dependency')
     for driver in ['AppleIntelTGLGraphics', 'AppleIntelTGLGraphicsFramebuffer']:
         if COMPAT not in providers.get('com.apple.driver.'+driver, {}).get('OSBundleLibraries', {}):
             raise ValueError(f'{label}: {driver} must require Compat')

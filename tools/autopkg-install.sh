@@ -6,7 +6,7 @@ for component in Common "$selected"; do
         exit 1
     }
 done
-echo "WhateverXe AutoPkg: macOS $version, selected $selected"
+echo "XePlus AutoPkg: macOS $version, selected $selected"
 for component in Common "$selected"; do
     library="$assets/$component/Library"
     for category in Extensions GPUBundles; do

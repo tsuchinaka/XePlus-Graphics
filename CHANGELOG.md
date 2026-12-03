@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.1
+
+Initial XePlus-Graphics release (based on WhateverXe-Graphics 0.4.6 signed payloads). Use with XePlus 0.0.1.
+
+### Added
+
+- Renamed the installer package, receipts, and build metadata to `XePlus-Graphics-0.0.1.pkg` (`com.tsuchinaka.XePlus.*`), while keeping the signed `org.b00t0x.AppleIntelTGLCompat` AuxKC payload ABI intact.
+- Added UHD G4 (`8086:9A78`) caps contract (`tools/g4_caps.json`, `tools/test_g4_caps.py`).
+- Added optional Metal 14+ / Vulkan (MoltenVK) compatibility shim in `extras/mtl-compat/` (`wxeg4_mtl_compat.m` with `attributeStride:` selectors, real IORegistry GPU name, and `MTLComputePipelineDescriptor` sanitizer).
+
 ## 0.4.6
 
 Use with WhateverXe 0.8.7.

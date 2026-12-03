@@ -87,7 +87,7 @@ for (const [version, expected] of Object.entries(input.cases)) {
         component = root / (name.replace(' ', '') + '.pkg')
         assert (component / 'Bom').is_file()
         info = ET.parse(component / 'PackageInfo').getroot()
-        assert info.attrib['identifier'] == 'org.b00t0x.WhateverXe.' + name.replace(' ', '')
+        assert info.attrib['identifier'] == 'com.tsuchinaka.XePlus.' + name.replace(' ', '')
         assert int(info.find('payload').attrib['numberOfFiles']) > 0
         for bundle in info.findall('./bundle-version/bundle'):
             assert bundle.attrib.get('path', '').startswith('Library/')

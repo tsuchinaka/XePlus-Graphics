@@ -27,6 +27,7 @@ for version, fail in [('11.7.11', False), ('26.7', False), ('26.7', True)]:
         removed = [root / p for p in payloads]
         retained = [
             library / 'Extensions/Other.kext/Contents/keep',
+            library / 'Extensions/XePlus.kext/Contents/keep',
             library / 'Extensions/WhateverXe.kext/Contents/keep',
             library / 'Extensions/AMFIPass.kext/Contents/keep',
             library / 'GPUBundles/XeCompilerAdapterNotes.bundle/keep',
@@ -52,7 +53,7 @@ elif name == 'kmutil':
     if os.environ['XE_TEST_FAIL'] == '1': sys.exit(27)
     Path(args[args.index('-A') + 1]).write_text('rebuilt')
 elif name == 'pkgutil' and args[0] == '--pkg-info':
-    sys.exit(0 if args[1] in ['org.b00t0x.WhateverXe.Common', 'org.b00t0x.WhateverXe.Tahoe', 'org.b00t0x.WhateverXe.AutoGraphics'] else 1)
+    sys.exit(0 if args[1] in ['com.tsuchinaka.XePlus.Common', 'com.tsuchinaka.XePlus.Tahoe', 'com.tsuchinaka.XePlus.AutoGraphics', 'org.b00t0x.WhateverXe.Common'] else 1)
 ''')
         mock.chmod(0o755)
         body = source.replace(guard, ': # Root guard checked above; test uses a temporary tree.')
@@ -77,10 +78,11 @@ elif name == 'pkgutil' and args[0] == '--pkg-info':
         assert ('--allow-missing-kdk' in commands) == version.startswith('26.')
         forgotten = [line for line in commands.splitlines() if '--forget' in line]
         expected = [] if fail else [
+            "pkgutil ['--forget', 'com.tsuchinaka.XePlus.Common']",
+            "pkgutil ['--forget', 'com.tsuchinaka.XePlus.Tahoe']",
+            "pkgutil ['--forget', 'com.tsuchinaka.XePlus.AutoGraphics']",
             "pkgutil ['--forget', 'org.b00t0x.WhateverXe.Common']",
-            "pkgutil ['--forget', 'org.b00t0x.WhateverXe.Tahoe']",
-            "pkgutil ['--forget', 'org.b00t0x.WhateverXe.AutoGraphics']",
         ]
         assert forgotten == expected
-        assert not list(kc.parent.glob('.WhateverXe.*'))
+        assert not list(kc.parent.glob('.XePlus.*'))
 print('PASS: distributed payload removal, unrelated files, receipts and AuxKC success/failure')

@@ -2,7 +2,7 @@
 
 # XePlus-Graphics
 
-Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6`). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
+Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.0.1`), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6` base, released as **XePlus-Graphics `0.0.1`**). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
 
 > Fork additions have only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01`, macOS 15.8.3 Sequoia). All checked-in signed payloads from upstream `v0.4.6` are untouched. If you are on different hardware, use upstream [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics).
 
@@ -15,11 +15,11 @@ Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus), fork
 
 ## Requirements & install
 
-- OpenCore with **Lilu 1.7.2+**, matching [XePlus](https://github.com/tsuchinaka/XePlus) / WhateverXe, [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext`.
+- OpenCore with **Lilu 1.7.2+**, matching [XePlus](https://github.com/tsuchinaka/XePlus) (`0.0.1`), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext`.
 - `csr-active-config = 03080000` (`0x803`). Full SIP is not supported.
 - macOS Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), or Tahoe (`26.7+`).
 
-Run `WhateverXe-Graphics-*.pkg` on macOS and reboot. For a clean install before Setup Assistant, place `AutoPkg-Assets.pkg` in `Library/Packages/` on your macOS USB installer with `AutoPkgInstaller 1.0.4` and `csr-active-config = 030A0000` (`0xA03`).
+Run `XePlus-Graphics-0.0.1.pkg` on macOS and reboot. For a clean install before Setup Assistant, place `AutoPkg-Assets.pkg` in `Library/Packages/` on your macOS USB installer with `AutoPkgInstaller 1.0.4` and `csr-active-config = 030A0000` (`0xA03`).
 
 To uninstall:
 
@@ -33,7 +33,7 @@ Needs macOS, Xcode CLT, and Python 3.10+ (plus Node.js and `rcodesign` 0.29.0 fo
 
 ```sh
 python3 tools/build.py
-python3 tools/test.py dist/WhateverXe-Graphics-0.4.6.pkg
+python3 tools/test.py dist/XePlus-Graphics-0.0.1.pkg
 ```
 
 Pass `--autopkg` to build `dist/autopkg/AutoPkg-Assets.pkg`.

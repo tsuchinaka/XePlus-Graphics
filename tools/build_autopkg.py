@@ -42,7 +42,7 @@ def build_autopkg(output, policy, components, sources, manifests):
         component.unlink()
         run('pkgutil', '--flatten', str(expanded), str(component))
         dist = ET.Element('installer-gui-script', minSpecVersion='2')
-        ET.SubElement(dist, 'title').text = 'WhateverXe Graphics — Automatic Installation'
+        ET.SubElement(dist, 'title').text = 'XePlus Graphics: Automatic Installation'
         ET.SubElement(dist, 'options', customize='never', rootVolumeOnly='true', hostArchitectures='x86_64')
         ET.SubElement(dist, 'domains', enable_anywhere='false', enable_currentUserHome='false', enable_localSystem='true')
         allowed = ET.SubElement(ET.SubElement(dist, 'volume-check', script='true'), 'allowed-os-versions')

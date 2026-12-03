@@ -32,7 +32,7 @@ def check_autopkg(expanded, manifest, boundaries):
     assert [p.name for p in expanded.glob('*.pkg')] == ['AutoGraphics.pkg']
     component = expanded / 'AutoGraphics.pkg'
     info = ET.parse(component / 'PackageInfo').getroot()
-    assert info.attrib['identifier'] == 'org.b00t0x.WhateverXe.AutoGraphics'
+    assert info.attrib['identifier'] == 'com.tsuchinaka.XePlus.AutoGraphics'
     assert info.attrib['version'] == policy['package_version']
     assert info.attrib['postinstall-action'] == 'restart'
     assert not (component / 'Payload').exists()
@@ -160,5 +160,5 @@ else: sys.exit(99)
                     assert not copied and not kmutil
                 if failure == 'copy-failed':
                     assert not kmutil
-            assert not list(kc.parent.glob('.WhateverXe.*'))
+            assert not list(kc.parent.glob('.XePlus.*'))
     print(f'PASS: 6 OS resource sets; {len(cases)} universal AutoPkg cases with real file copies, no receipt mocks')

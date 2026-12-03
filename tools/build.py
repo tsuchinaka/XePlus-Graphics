@@ -13,7 +13,7 @@ from kext_dependencies import check_payload_sets
 from servicing_policy import check_payloads
 
 HERE = Path(__file__).resolve().parent
-PREFIX = 'org.b00t0x.WhateverXe'
+PREFIX = 'com.tsuchinaka.XePlus'
 ROOT = HERE.parent
 
 
@@ -100,7 +100,7 @@ def main():
                 '--identifier', PREFIX + '.' + component_id, '--version', version,
                 '--scripts', str(scripts), str(work / (component_id + '.pkg')))
         dist = ET.Element('installer-gui-script', minSpecVersion='2')
-        ET.SubElement(dist, 'title').text = 'WhateverXe Graphics'
+        ET.SubElement(dist, 'title').text = 'XePlus Graphics'
         ET.SubElement(dist, 'options', customize='never', rootVolumeOnly='true', hostArchitectures='x86_64')
         ET.SubElement(dist, 'domains', enable_anywhere='false', enable_currentUserHome='false', enable_localSystem='true')
         ranges = ET.SubElement(ET.SubElement(dist, 'volume-check', script='true'), 'allowed-os-versions')
@@ -123,7 +123,7 @@ def main():
         ET.indent(dist)
         distribution = work / 'Distribution'
         ET.ElementTree(dist).write(distribution, encoding='utf-8', xml_declaration=True)
-        package = output / f'WhateverXe-Graphics-{version}.pkg'
+        package = output / f'XePlus-Graphics-{version}.pkg'
         run('productbuild', '--distribution', str(distribution), '--package-path', str(work), str(package))
         shutil.copyfile(distribution, output / 'Distribution.xml')
     # Development provenance stays outside the installer and installed system.

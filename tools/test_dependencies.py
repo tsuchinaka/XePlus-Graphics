@@ -190,10 +190,11 @@ class BuildPreflightTests(unittest.TestCase):
                 path.write_bytes(original)
 
     def test_efi_only_dependency_stops_build(self):
-        info = plistlib.loads(self.provider.read_bytes())
-        info['OSBundleLibraries'] = {'org.b00t0x.WhateverXe': '0.8.0'}
-        self.provider.write_bytes(plistlib.dumps(info))
-        self.assert_build_rejected()
+        for ident in ('com.tsuchinaka.XePlus', 'org.b00t0x.WhateverXe'):
+            info = plistlib.loads(self.provider.read_bytes())
+            info['OSBundleLibraries'] = {ident: '0.0.1'}
+            self.provider.write_bytes(plistlib.dumps(info))
+            self.assert_build_rejected()
 
 
 if __name__ == '__main__':

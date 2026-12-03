@@ -42,7 +42,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: python3 tools/build.py --tag "$RELEASE_TAG"
       - name: Verify signatures, payloads and version selection
-        run: python3 tools/test.py dist/WhateverXe-Graphics-*.pkg
+        run: python3 tools/test.py dist/XePlus-Graphics-*.pkg
       - name: Build and verify automatic-installation pkg
         run: |
           python3 tools/build.py --autopkg
@@ -64,7 +64,7 @@ jobs:
 
   release:
     name: Prepare draft release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'b00t0x/WhateverXe-Graphics'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'tsuchinaka/XePlus-Graphics'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
