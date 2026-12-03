@@ -26,6 +26,10 @@ static BOOL (*orig_supportsDynamicAttributeStride)(id, SEL) = NULL;
 static NSString *(*orig_deviceName)(id, SEL) = NULL;
 static id (*orig_newComputePSO)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **) = NULL;
 static void (*orig_newComputePSOAsync)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, id) = NULL;
+static id (*orig_newRenderPSOSimple)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) = NULL;
+static id (*orig_newRenderPSO)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **) = NULL;
+static void (*orig_newRenderPSOSimpleAsync)(id, SEL, MTLRenderPipelineDescriptor *, id) = NULL;
+static void (*orig_newRenderPSOAsync)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id) = NULL;
 static NSString *gResolvedDeviceName = nil;
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -185,6 +189,65 @@ static void wxeg4_newComputePSOAsync(
     BOOL copied = NO;
     MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
     orig_newComputePSOAsync(self, _cmd, useDesc, opts, handler);
+    if (copied) [useDesc release];
+}
+
+// XeCompilerAdapter.bundle rejects MTLRenderPipelineDescriptor with
+// supportIndirectCommandBuffers=YES ("Xe compiler unsupported fragment/vertex state").
+// WebKit's WebGPU.framework (Safari) and modern Metal 3 renderers set it on render
+// descriptors. Shallow-copy on MTLIGAccel* only when set so callers are not mutated.
+static inline MTLRenderPipelineDescriptor *sanitizeRenderDesc(
+    id dev, MTLRenderPipelineDescriptor *desc, BOOL *didCopy) {
+    *didCopy = NO;
+    if (!desc || !desc.supportIndirectCommandBuffers) return desc;
+    Class cls = object_getClass(dev);
+    uintptr_t cached = __atomic_load_n(&gDeviceCls, __ATOMIC_ACQUIRE);
+    BOOL isIntel = (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) || isLegacyIntelMetalClass(cls);
+    if (!isIntel) return desc;
+    if (cached == 0) __atomic_store_n(&gDeviceCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+    MTLRenderPipelineDescriptor *copy = [desc copy];
+    if (!copy) return desc;
+    copy.supportIndirectCommandBuffers = NO;
+    *didCopy = YES;
+    return copy;
+}
+
+static id wxeg4_newRenderPSOSimple(
+    id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, NSError **err) {
+    if (!orig_newRenderPSOSimple) return nil;
+    BOOL copied = NO;
+    MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    id res = orig_newRenderPSOSimple(self, _cmd, useDesc, err);
+    if (copied) [useDesc release];
+    return res;
+}
+
+static id wxeg4_newRenderPSO(
+    id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+    MTLAutoreleasedRenderPipelineReflection *refl, NSError **err) {
+    if (!orig_newRenderPSO) return nil;
+    BOOL copied = NO;
+    MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    id res = orig_newRenderPSO(self, _cmd, useDesc, opts, refl, err);
+    if (copied) [useDesc release];
+    return res;
+}
+
+static void wxeg4_newRenderPSOSimpleAsync(
+    id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, id handler) {
+    if (!orig_newRenderPSOSimpleAsync) return;
+    BOOL copied = NO;
+    MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    orig_newRenderPSOSimpleAsync(self, _cmd, useDesc, handler);
+    if (copied) [useDesc release];
+}
+
+static void wxeg4_newRenderPSOAsync(
+    id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, id handler) {
+    if (!orig_newRenderPSOAsync) return;
+    BOOL copied = NO;
+    MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    orig_newRenderPSOAsync(self, _cmd, useDesc, opts, handler);
     if (copied) [useDesc release];
 }
 
@@ -378,6 +441,18 @@ static void wxeg4_install_mtl_compat(void) {
         orig_newComputePSOAsync = (void (*)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, id))
             swizzleIfMatching(devCls, @selector(newComputePipelineStateWithDescriptor:options:completionHandler:),
                               "v40@0:8@16Q24@?32", (IMP)wxeg4_newComputePSOAsync);
+        orig_newRenderPSOSimple = (id (*)(id, SEL, MTLRenderPipelineDescriptor *, NSError **))
+            swizzleIfMatching(devCls, @selector(newRenderPipelineStateWithDescriptor:error:),
+                              "@32@0:8@16^@24", (IMP)wxeg4_newRenderPSOSimple);
+        orig_newRenderPSO = (id (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **))
+            swizzleIfMatching(devCls, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),
+                              "@48@0:8@16Q24^@32^@40", (IMP)wxeg4_newRenderPSO);
+        orig_newRenderPSOSimpleAsync = (void (*)(id, SEL, MTLRenderPipelineDescriptor *, id))
+            swizzleIfMatching(devCls, @selector(newRenderPipelineStateWithDescriptor:completionHandler:),
+                              "v32@0:8@16@?24", (IMP)wxeg4_newRenderPSOSimpleAsync);
+        orig_newRenderPSOAsync = (void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id))
+            swizzleIfMatching(devCls, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:),
+                              "v40@0:8@16Q24@?32", (IMP)wxeg4_newRenderPSOAsync);
     }
 
     // Default MoltenVK Argument Buffers OFF on legacy TGL 16.0.32 (avoids

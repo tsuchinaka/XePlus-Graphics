@@ -102,7 +102,28 @@ int main(void) {
             printf("Compute 4/4 attributeStride selectors (2+10+30=%u): PASS\n", got);
         }
 
-        printf("ALL 9 METAL 14 COMPATIBILITY CHECKS PASSED\n");
+        // 3. Test Render PSO with supportIndirectCommandBuffers=YES (WebGPU / Metal 3)
+        {
+            NSError *err = nil;
+            NSString *rsrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                "vertex float4 vs(uint i [[vertex_id]]) { return float4(0,0,0,1); }\n"
+                "fragment float4 fs() { return float4(1,0,0,1); }\n";
+            id<MTLLibrary> rlib = [dev newLibraryWithSource:rsrc options:nil error:&err];
+            MTLRenderPipelineDescriptor *rdesc = [MTLRenderPipelineDescriptor new];
+            rdesc.vertexFunction = [rlib newFunctionWithName:@"vs"];
+            rdesc.fragmentFunction = [rlib newFunctionWithName:@"fs"];
+            rdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            rdesc.supportIndirectCommandBuffers = YES;
+            id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rdesc error:&err];
+            if (!rpso || !rdesc.supportIndirectCommandBuffers) {
+                fprintf(stderr, "FAIL: render PSO ICB err=%s mutated=%d\n",
+                        err ? err.localizedDescription.UTF8String : "(null)", (int)!rdesc.supportIndirectCommandBuffers);
+                return 7;
+            }
+            printf("Render PSO supportIndirectCommandBuffers=YES sanitizer: PASS\n");
+        }
+
+        printf("ALL 10 METAL 14 COMPATIBILITY CHECKS PASSED\n");
     }
     return 0;
 }
