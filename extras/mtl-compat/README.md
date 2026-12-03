@@ -9,7 +9,7 @@ MoltenVK 1.2.8+ enables `dynamicAttributeStride` whenever `mvkOSVersion() >= 14.
 ## How It Works
 
 - `wxeg4_mtl_compat.m` compiles with `-fno-objc-arc -O3` and links `-Wl,-reexport_library` against `@loader_path/impostor_orig.dylib` so the untouched upstream `impostor.dylib` from `WhateverXe-Graphics` continues handling `BinaryArchive` compatibility and descriptor placement.
-- At load time, it validates type encodings and overrides `_MTLDevice.supportsDynamicAttributeStride -> NO` plus the 8 `attributeStride:` methods on `MTLIGAccelRenderCommandEncoder` / `MTLIGAccelComputeCommandEncoder`, caching `Class` pointers atomically and tail-calling native `IMP`s directly (zero ARC retain/release or string comparisons on the hot path).
+- At load time, it validates type encodings and overrides `_MTLDevice.supportsDynamicAttributeStride -> NO`, `_MTLDevice.name` (replacing `"Intel(R) TGL Unknown"` with the real IORegistry `model` or device-id GPU name for both Metal and MoltenVK/Vulkan), and the 8 `attributeStride:` methods on `MTLIGAccelRenderCommandEncoder` / `MTLIGAccelComputeCommandEncoder`, caching `Class` pointers atomically and tail-calling native `IMP`s directly (zero ARC retain/release or string comparisons on the hot path).
 - When using [`tsuchinaka/XePlus`](https://github.com/tsuchinaka/XePlus) (`commit dfb093a`+), `"impostor_orig.dylib"` and `"CS"` are allowlisted in `kern_xe_data_policy.hpp` so Safari `WebKit.GPU` WebGL loads the bundle cleanly.
 
 ## Build, Sign & Install
@@ -22,7 +22,7 @@ mkdir -p build
 # 1. Build impostor.dylib re-exporting @loader_path/impostor_orig.dylib
 cp /Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/impostor.dylib build/impostor_orig.dylib
 clang -arch x86_64 -mmacosx-version-min=11.0 -O3 -fno-objc-arc -dynamiclib \
-  -framework Foundation -framework Metal -lobjc \
+  -framework Foundation -framework Metal -framework IOKit -lobjc \
   -install_name @loader_path/impostor.dylib \
   -Wl,-reexport_library,build/impostor_orig.dylib \
   -o build/impostor.dylib wxeg4_mtl_compat.m

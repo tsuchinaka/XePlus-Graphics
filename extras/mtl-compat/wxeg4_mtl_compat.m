@@ -9,7 +9,9 @@
 //   secondary objc_msgSend).
 
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -20,6 +22,8 @@ typedef void (*SetBytesFn)(id, SEL, const void *, NSUInteger, NSUInteger);
 typedef void (*SetBufsFn)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, NSRange);
 
 static BOOL (*orig_supportsDynamicAttributeStride)(id, SEL) = NULL;
+static NSString *(*orig_deviceName)(id, SEL) = NULL;
+static NSString *gResolvedDeviceName = nil;
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
 static void (*orig_setVertexBufferOffset)(id, SEL, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -95,6 +99,69 @@ static BOOL wxeg4_supportsDynamicAttributeStride(id self, SEL _cmd) {
         return NO;
     }
     return orig_supportsDynamicAttributeStride ? orig_supportsDynamicAttributeStride(self, _cmd) : NO;
+}
+
+static NSString *resolveIntelDeviceName(id dev) {
+    NSString *resolved = nil;
+    uint64_t regID = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, @selector(registryID));
+    if (regID != 0) {
+        CFMutableDictionaryRef match = IORegistryEntryIDMatching(regID);
+        io_service_t svc = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : IO_OBJECT_NULL;
+        if (svc != IO_OBJECT_NULL) {
+            CFTypeRef modelProp = IORegistryEntrySearchCFProperty(
+                svc, kIOServicePlane, CFSTR("model"), kCFAllocatorDefault,
+                kIORegistryIterateRecursively | kIORegistryIterateParents);
+            if (modelProp) {
+                if (CFGetTypeID(modelProp) == CFDataGetTypeID()) {
+                    const UInt8 *bytes = CFDataGetBytePtr((CFDataRef)modelProp);
+                    CFIndex len = CFDataGetLength((CFDataRef)modelProp);
+                    while (len > 0 && bytes[len - 1] == '\0') len--;
+                    if (len > 0) {
+                        resolved = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+                    }
+                } else if (CFGetTypeID(modelProp) == CFStringGetTypeID()) {
+                    NSString *s = (NSString *)modelProp;
+                    if (s.length > 0) resolved = [s copy];
+                }
+                CFRelease(modelProp);
+            }
+            if (!resolved) {
+                CFTypeRef devIdProp = IORegistryEntrySearchCFProperty(
+                    svc, kIOServicePlane, CFSTR("device-id"), kCFAllocatorDefault,
+                    kIORegistryIterateRecursively | kIORegistryIterateParents);
+                if (devIdProp) {
+                    if (CFGetTypeID(devIdProp) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)devIdProp) >= 2) {
+                        uint16_t did = 0;
+                        memcpy(&did, CFDataGetBytePtr((CFDataRef)devIdProp), sizeof(did));
+                        if (did == 0x9A78 || did == 0x9A60 || did == 0x9A68 || did == 0x9A70) {
+                            resolved = [@"Intel(R) UHD Graphics" copy];
+                        } else {
+                            resolved = [@"Intel(R) Iris(R) Xe Graphics" copy];
+                        }
+                    }
+                    CFRelease(devIdProp);
+                }
+            }
+            IOObjectRelease(svc);
+        }
+    }
+    return resolved ? resolved : [@"Intel(R) Xe Graphics" copy];
+}
+
+static NSString *wxeg4_deviceName(id self, SEL _cmd) {
+    NSString *orig = orig_deviceName ? orig_deviceName(self, _cmd) : nil;
+    if (!orig) return nil;
+    Class cls = object_getClass(self);
+    uintptr_t cached = __atomic_load_n(&gDeviceCls, __ATOMIC_ACQUIRE);
+    BOOL isIntel = (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) || isLegacyIntelMetalClass(cls);
+    if (!isIntel) return orig;
+    if (cached == 0) __atomic_store_n(&gDeviceCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+    if (![orig isEqualToString:@"Intel(R) TGL Unknown"]) return orig;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gResolvedDeviceName = resolveIntelDeviceName(self);
+    });
+    return gResolvedDeviceName ? gResolvedDeviceName : orig;
 }
 
 // --- Render command encoder attributeStride: direct-IMP fast path ---
@@ -263,6 +330,8 @@ static void wxeg4_install_mtl_compat(void) {
                     (BOOL (*)(id, SEL))method_setImplementation(m, (IMP)wxeg4_supportsDynamicAttributeStride);
             }
         }
+        orig_deviceName = (NSString *(*)(id, SEL))
+            swizzleIfMatching(devCls, @selector(name), "@16@0:8", (IMP)wxeg4_deviceName);
     }
 
     Class encCls = objc_getClass("_MTLCommandEncoder");

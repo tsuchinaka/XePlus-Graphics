@@ -16,6 +16,10 @@ int main(void) {
             fprintf(stderr, "FAIL: expected supportsDynamicAttributeStride=0\n");
             return 2;
         }
+        if ([dev.name isEqualToString:@"Intel(R) TGL Unknown"]) {
+            fprintf(stderr, "FAIL: device name still 'Intel(R) TGL Unknown'\n");
+            return 6;
+        }
 
         // Verify original impostor_orig.dylib archive compatibility still works
         NSError *archErr = nil;
