@@ -4,6 +4,8 @@
 
 Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.0.1`), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6` base, released as **XePlus-Graphics `0.0.1`**). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
 
+> **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
+
 > Fork additions have only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01`, macOS 15.8.3 Sequoia). All checked-in signed payloads from upstream `v0.4.6` are untouched. If you are on different hardware, use upstream [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics).
 
 [CHANGELOG](CHANGELOG.md) · [Sources & signing](docs/SOURCES.md)
