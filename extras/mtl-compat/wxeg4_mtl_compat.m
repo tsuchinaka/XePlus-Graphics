@@ -12,6 +12,7 @@
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <mach/mach_time.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <stdlib.h>
@@ -31,6 +32,58 @@ static id (*orig_newRenderPSO)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipeli
 static void (*orig_newRenderPSOSimpleAsync)(id, SEL, MTLRenderPipelineDescriptor *, id) = NULL;
 static void (*orig_newRenderPSOAsync)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id) = NULL;
 static NSString *gResolvedDeviceName = nil;
+
+// Per-process gate for synchronous PSO creation plus slow-PSO telemetry.
+// MTLCompilerService already serializes build requests on its own serial
+// queue and adapter.dylib holds _xe_air_lock only around its LLVM AIR
+// translation, so this gate does not change either. It only stops one
+// client process from stacking synchronous PSO creations on top of each
+// other (each one waits for the service anyway).
+static dispatch_semaphore_t gWxeg4PsoGate = NULL;
+static mach_timebase_info_data_t gWxeg4Timebase;
+static uint64_t gWxeg4PsoSyncCount = 0;
+static uint64_t gWxeg4PsoSanitizedCount = 0;
+static uint64_t gWxeg4PsoSlowCount = 0;
+static uint64_t gWxeg4PsoTotalNs = 0;
+static uint64_t gWxeg4PsoMaxNs = 0;
+static const uint64_t kWxeg4PsoSlowNs = 100000000ULL; // 100 ms
+
+static inline uint64_t wxeg4PsoNowNs(void) {
+    uint64_t ticks = mach_absolute_time();
+    if (gWxeg4Timebase.denom == 0) return ticks;
+    return (uint64_t)((unsigned __int128)ticks * (unsigned __int128)gWxeg4Timebase.numer /
+                      (unsigned __int128)gWxeg4Timebase.denom);
+}
+static inline void wxeg4PsoGateWait(void) {
+    if (gWxeg4PsoGate) dispatch_semaphore_wait(gWxeg4PsoGate, DISPATCH_TIME_FOREVER);
+}
+static inline void wxeg4PsoGateSignal(void) {
+    if (gWxeg4PsoGate) dispatch_semaphore_signal(gWxeg4PsoGate);
+}
+static void wxeg4PsoRecord(uint64_t startNs, const char *kind) {
+    uint64_t endNs = wxeg4PsoNowNs();
+    uint64_t dt = endNs >= startNs ? endNs - startNs : 0;
+    __atomic_add_fetch(&gWxeg4PsoSyncCount, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gWxeg4PsoTotalNs, dt, __ATOMIC_RELAXED);
+    uint64_t curMax = __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED);
+    while (dt > curMax &&
+           !__atomic_compare_exchange_n(&gWxeg4PsoMaxNs, &curMax, dt, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (dt >= kWxeg4PsoSlowNs) {
+        uint64_t slow = __atomic_add_fetch(&gWxeg4PsoSlowCount, 1, __ATOMIC_RELAXED);
+        // First slow PSO per process, then every 16th: startup shader waves
+        // can exceed 100 ms many times over and must not flood the log.
+        if (slow == 1 || (slow & 15ULL) == 0) {
+            uint64_t total = __atomic_load_n(&gWxeg4PsoSyncCount, __ATOMIC_RELAXED);
+            uint64_t savedNs = __atomic_load_n(&gWxeg4PsoTotalNs, __ATOMIC_RELAXED);
+            uint64_t sanitized = __atomic_load_n(&gWxeg4PsoSanitizedCount, __ATOMIC_RELAXED);
+            NSLog(@"[wxeg4] slow %s PSO %.1f ms (sync=%llu slow=%llu sanitized=%llu total=%.1f s max=%.1f ms)",
+                  kind, dt / 1e6, (unsigned long long)total, (unsigned long long)slow,
+                  (unsigned long long)sanitized, savedNs / 1e9,
+                  __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED) / 1e6);
+        }
+    }
+}
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
 static void (*orig_setVertexBufferOffset)(id, SEL, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -168,6 +221,7 @@ static MTLComputePipelineDescriptor *sanitizeComputeDesc(id dev, MTLComputePipel
     if (!copy) return desc;
     copy.maxTotalThreadsPerThreadgroup = 0;
     copy.supportIndirectCommandBuffers = NO;
+    __atomic_add_fetch(&gWxeg4PsoSanitizedCount, 1, __ATOMIC_RELAXED);
     *didCopy = YES;
     return copy;
 }
@@ -178,7 +232,11 @@ static id wxeg4_newComputePSO(
     if (!orig_newComputePSO) return nil;
     BOOL copied = NO;
     MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
+    uint64_t startNs = wxeg4PsoNowNs();
+    wxeg4PsoGateWait();
     id res = orig_newComputePSO(self, _cmd, useDesc, opts, refl, err);
+    wxeg4PsoGateSignal();
+    wxeg4PsoRecord(startNs, "compute");
     if (copied) [useDesc release];
     return res;
 }
@@ -208,6 +266,7 @@ static inline MTLRenderPipelineDescriptor *sanitizeRenderDesc(
     MTLRenderPipelineDescriptor *copy = [desc copy];
     if (!copy) return desc;
     copy.supportIndirectCommandBuffers = NO;
+    __atomic_add_fetch(&gWxeg4PsoSanitizedCount, 1, __ATOMIC_RELAXED);
     *didCopy = YES;
     return copy;
 }
@@ -217,7 +276,11 @@ static id wxeg4_newRenderPSOSimple(
     if (!orig_newRenderPSOSimple) return nil;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    uint64_t startNs = wxeg4PsoNowNs();
+    wxeg4PsoGateWait();
     id res = orig_newRenderPSOSimple(self, _cmd, useDesc, err);
+    wxeg4PsoGateSignal();
+    wxeg4PsoRecord(startNs, "render");
     if (copied) [useDesc release];
     return res;
 }
@@ -228,7 +291,11 @@ static id wxeg4_newRenderPSO(
     if (!orig_newRenderPSO) return nil;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    uint64_t startNs = wxeg4PsoNowNs();
+    wxeg4PsoGateWait();
     id res = orig_newRenderPSO(self, _cmd, useDesc, opts, refl, err);
+    wxeg4PsoGateSignal();
+    wxeg4PsoRecord(startNs, "render");
     if (copied) [useDesc release];
     return res;
 }
@@ -414,6 +481,8 @@ static IMP swizzleIfMatching(Class cls, SEL sel, const char *expectedEncoding, I
 
 __attribute__((constructor))
 static void wxeg4_install_mtl_compat(void) {
+    mach_timebase_info(&gWxeg4Timebase);
+    gWxeg4PsoGate = dispatch_semaphore_create(1);
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
     gSelSetVertexBytes        = @selector(setVertexBytes:length:atIndex:);
