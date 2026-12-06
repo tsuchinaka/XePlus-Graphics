@@ -226,15 +226,33 @@ static MTLComputePipelineDescriptor *sanitizeComputeDesc(id dev, MTLComputePipel
     return copy;
 }
 
+// macOS 13-15 Metal SPI option bit (1 << 18 = 0x40000), passed by
+// AppleMetalOpenGLRenderer (opts = 0x40003) and newer frameworks. Big Sur
+// AppleIntelTGLGraphicsMTLDriver (16.0.32) + XeCompilerAdapter reject
+// requests with this extra flag ("Xe compiler unsupported serialized request"),
+// causing AppleMetalOpenGLRenderer to fall back to CPU software rendering.
+static inline MTLPipelineOption sanitizePipelineOptions(id dev, MTLPipelineOption opts) {
+    const MTLPipelineOption kUnsupportedSpiBit = (MTLPipelineOption)0x40000ULL;
+    if (__builtin_expect((opts & kUnsupportedSpiBit) == 0, 1)) return opts;
+    Class cls = object_getClass(dev);
+    uintptr_t cached = __atomic_load_n(&gDeviceCls, __ATOMIC_ACQUIRE);
+    BOOL isIntel = (__builtin_expect((uintptr_t)cls == cached && cached != 0, 1)) || isLegacyIntelMetalClass(cls);
+    if (!isIntel) return opts;
+    if (cached == 0) __atomic_store_n(&gDeviceCls, (uintptr_t)cls, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gWxeg4PsoSanitizedCount, 1, __ATOMIC_RELAXED);
+    return opts & ~kUnsupportedSpiBit;
+}
+
 static id wxeg4_newComputePSO(
     id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
     MTLAutoreleasedComputePipelineReflection *refl, NSError **err) {
     if (!orig_newComputePSO) return nil;
     BOOL copied = NO;
     MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
+    MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
-    id res = orig_newComputePSO(self, _cmd, useDesc, opts, refl, err);
+    id res = orig_newComputePSO(self, _cmd, useDesc, useOpts, refl, err);
     wxeg4PsoGateSignal();
     wxeg4PsoRecord(startNs, "compute");
     if (copied) [useDesc release];
@@ -246,7 +264,8 @@ static void wxeg4_newComputePSOAsync(
     if (!orig_newComputePSOAsync) return;
     BOOL copied = NO;
     MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
-    orig_newComputePSOAsync(self, _cmd, useDesc, opts, handler);
+    MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
+    orig_newComputePSOAsync(self, _cmd, useDesc, useOpts, handler);
     if (copied) [useDesc release];
 }
 
@@ -291,9 +310,10 @@ static id wxeg4_newRenderPSO(
     if (!orig_newRenderPSO) return nil;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
-    id res = orig_newRenderPSO(self, _cmd, useDesc, opts, refl, err);
+    id res = orig_newRenderPSO(self, _cmd, useDesc, useOpts, refl, err);
     wxeg4PsoGateSignal();
     wxeg4PsoRecord(startNs, "render");
     if (copied) [useDesc release];
@@ -314,7 +334,8 @@ static void wxeg4_newRenderPSOAsync(
     if (!orig_newRenderPSOAsync) return;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
-    orig_newRenderPSOAsync(self, _cmd, useDesc, opts, handler);
+    MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
+    orig_newRenderPSOAsync(self, _cmd, useDesc, useOpts, handler);
     if (copied) [useDesc release];
 }
 
