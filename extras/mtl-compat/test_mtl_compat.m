@@ -121,9 +121,21 @@ int main(void) {
                 return 7;
             }
             printf("Render PSO supportIndirectCommandBuffers=YES sanitizer: PASS\n");
+
+            // 4. Test Render PSO with AppleMetalOpenGLRenderer SPI option bit 0x40000
+            rdesc.supportIndirectCommandBuffers = NO;
+            MTLPipelineOption spiOpts = (MTLPipelineOption)(MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo | 0x40000ULL);
+            MTLAutoreleasedRenderPipelineReflection refl = nil;
+            id<MTLRenderPipelineState> glpso = [dev newRenderPipelineStateWithDescriptor:rdesc options:spiOpts reflection:&refl error:&err];
+            if (!glpso) {
+                fprintf(stderr, "FAIL: render PSO SPI option 0x40003 err=%s\n",
+                        err ? err.localizedDescription.UTF8String : "(null)");
+                return 8;
+            }
+            printf("Render PSO SPI option 0x40003 (AppleMetalOpenGLRenderer) sanitizer: PASS\n");
         }
 
-        printf("ALL 10 METAL 14 COMPATIBILITY CHECKS PASSED\n");
+        printf("ALL 11 METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
     }
     return 0;
 }
