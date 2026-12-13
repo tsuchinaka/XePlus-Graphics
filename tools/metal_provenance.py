@@ -14,6 +14,7 @@ def check_metal_provenance(provenance, current_hashes):
         ('depth_stencil_surface', 'public', 'stencil'),
         ('mps_vector_conversions', 'stencil', 'mps'),
         ('counter_set_lifetime', 'mps', 'counter'),
+        ('mtl_compute_patches', 'counter', 'mtlcompute'),
     ):
         inputs = history[predecessor]['sha256']
         if section == 'depth_stencil_surface':
@@ -22,5 +23,5 @@ def check_metal_provenance(provenance, current_hashes):
                                 ('signed_sha256', history[output]['sha256'])):
             if provenance[section][field] != expected:
                 raise ValueError(f'{section}.{field}: differs from signed Git history')
-    if current_hashes != history['counter']['sha256']:
+    if current_hashes != history['mtlcompute']['sha256']:
         raise ValueError('current Metal files differ from the final signed stage')

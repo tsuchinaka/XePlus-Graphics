@@ -624,5 +624,27 @@
     "helper_sha256": "8742fbfd027e707c0dbb71d6f4faa0d19812a0b1866997aff2db2d02bd60edd4",
     "native_sections_unchanged": true,
     "existing_dependency_ordinals_unchanged": true
+  },
+  "mtl_compute_patches": {
+    "contract": "MTL compute preamble fixes from WhateverXe #331/#239 (rodgod-rr G15): binding-table prefetch count 0, STATE_BASE_ADDRESS programmed in 3D mode with state/constant/texture/instruction cache invalidate after SBA, SBA emitted on every compute dispatch, fused Winograd fp16 variants excluded. Applied byte-verified by extras/mtl-compat/patch_mtl_compute.py and re-signed with the XePlus Software Signing chain preserving identifier com.apple.driver.AppleIntelTGLGraphicsMTLDriver. Tahoe payload only; all other OS payloads identical to the counter stage.",
+    "sources_sha256": {
+      "extras/mtl-compat/patch_mtl_compute.py": "8315f8d36c37c1eadbcfb706dcd79a14269d9c4f093c6fa14b6150730a0df816"
+    },
+    "predecessor_sha256": {
+      "payloads/Big Sur/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "655b376c9a8effcb9ebf8fbe623de30b0fb61ddcc439d2b174f34e0c2af5d076",
+      "payloads/Monterey/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "546423663f70629f5c3e7ae0bc9b66a873bbe29d400887230098c0f9c557b8e7",
+      "payloads/Sequoia/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "c636c792aa0b730e125ecd15c14328fc32520143f28419803d036e453c2ee8be",
+      "payloads/Sonoma/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "8679a57639a9d073768f45bbc9c73bd03f01a6bc91ca7270a40b82f67eac400a",
+      "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "7ae02fe7b6df6e708db1d2670589a46ada45cac1b21c20d7750d9412d5c7a3c3",
+      "payloads/Ventura/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "0624ffe08341d1fc8392d65bd6e897e9b7d91c4a727e14dbaf30fb88a47cc8cc"
+    },
+    "signed_sha256": {
+      "payloads/Ventura/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "0624ffe08341d1fc8392d65bd6e897e9b7d91c4a727e14dbaf30fb88a47cc8cc",
+      "payloads/Sequoia/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "c636c792aa0b730e125ecd15c14328fc32520143f28419803d036e453c2ee8be",
+      "payloads/Big Sur/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "655b376c9a8effcb9ebf8fbe623de30b0fb61ddcc439d2b174f34e0c2af5d076",
+      "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "8e84bb7fc01db3951661a1a649e038813bdbad14d8712321c04926d5e32d0a23",
+      "payloads/Monterey/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "546423663f70629f5c3e7ae0bc9b66a873bbe29d400887230098c0f9c557b8e7",
+      "payloads/Sonoma/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "8679a57639a9d073768f45bbc9c73bd03f01a6bc91ca7270a40b82f67eac400a"
+    }
   }
 }
