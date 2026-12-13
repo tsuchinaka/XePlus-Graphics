@@ -15,7 +15,11 @@ MOD_LEAF = '6de7fc5377deac4f5fe21194684f57f553c3592c'
 # The Tahoe MTL driver was deliberately re-signed with this fork's XePlus
 # Software Signing chain when the #331 compute patches landed (provenance
 # stage 'mtlcompute'); every other payload keeps the MOD leaf above.
-XEPLUS_LEAF = '375d88207cd0565735b56fe28259a96c64fcbe13'
+# macOS codesign writes the designated requirement as identifier +
+# certificate root, so the XePlus Root CA SHA-1 (from the DR string in
+# rcodesign's print-signature-info output) is the anchor to assert here,
+# where MOD-signed files assert their leaf via `certificate leaf = H"..."`.
+XEPLUS_ROOT = '2c62c2133c84a53d4637ed5845dea5dd7c213853'
 TAHOE_MTL_DRIVER = 'payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver'
 APPLE_BACKEND = 'a27eaea380aee524a1972927cb44774da1affe0cea93e94c307927f38d41aaf4'
 MAGICS = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'}
@@ -56,7 +60,7 @@ def main():
         if path.name != 'libigc-tgl.dylib':
             rel = str(path.relative_to(ROOT))
             assert MOD_LEAF.encode() in info or (
-                rel == TAHOE_MTL_DRIVER and XEPLUS_LEAF.encode() in info), path
+                rel == TAHOE_MTL_DRIVER and XEPLUS_ROOT.encode() in info), path
         result = subprocess.run(['codesign', '--verify', '--strict', str(path)], capture_output=True)
         # This private Mod chain is intentionally not installed in the CI trust
         # store. CMS verification above checks it cryptographically instead.
