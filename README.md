@@ -6,9 +6,14 @@ Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
 
-> Fork additions have only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01`, macOS 15.8.3 Sequoia). All checked-in signed payloads from upstream `v0.4.6` are untouched. If you are on different hardware, use upstream [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics).
+> Fork additions have only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01`, macOS 15.8.3 Sequoia and macOS 26.7.3 Tahoe). Checked-in signed payloads from upstream `v0.4.6` are untouched except the Tahoe MTL driver (see Status below). If you are on different hardware, use upstream [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics).
 
 [CHANGELOG](CHANGELOG.md) · [Sources & signing](docs/SOURCES.md)
+
+## Status (2026-12-13)
+
+- **Tahoe MTL compute patches (#331, provenance stage `mtlcompute`):** binding-table prefetch count 0, `STATE_BASE_ADDRESS` programmed in 3D mode with state/constant/texture/instruction cache invalidate after SBA, SBA emitted on every compute dispatch, fused Winograd fp16 variants excluded. Applied byte-verified by [`extras/mtl-compat/patch_mtl_compute.py`](extras/mtl-compat/patch_mtl_compute.py) and re-signed with the XePlus Software Signing chain (never ad-hoc inside GPUBundles); live-validated on the HP 240 G8 (compat checks 11/11, parallel-compute storm clean with `recoveryCount=0`). All other OS payloads remain byte-identical to the upstream `counter` stage.
+- Full suite passes with real `rcodesign` (`python3 tools/test.py dist/XePlus-Graphics-0.0.1.pkg`): 57 signed Mach-O files verified, 557 reconstructed payload files.
 
 ## What's different from upstream
 
