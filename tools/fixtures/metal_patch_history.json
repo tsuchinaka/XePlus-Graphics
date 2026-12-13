@@ -46,7 +46,7 @@
       }
     },
     "mtlcompute": {
-      "commit": "0000000000000000000000000000000000000000",
+      "commit": "32d9cb56d930028de78ad24aa6c95ea567952f06",
       "sha256": {
         "payloads/Ventura/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "0624ffe08341d1fc8392d65bd6e897e9b7d91c4a727e14dbaf30fb88a47cc8cc",
         "payloads/Sequoia/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver": "c636c792aa0b730e125ecd15c14328fc32520143f28419803d036e453c2ee8be",
