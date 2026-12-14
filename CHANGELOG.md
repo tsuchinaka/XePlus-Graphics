@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Clear per-user Metal shader caches (`com.apple.metal`, `com.apple.metalfe`, `com.apple.gpuarchiver`) for `_windowserver` and the console user during macOS Installer `postinstall` so shaders rebuild cleanly for the updated graphics bundles after reboot.
+
 ## 0.0.1
 
 Initial XePlus-Graphics release (based on WhateverXe-Graphics 0.4.6 signed payloads). Use with XePlus 0.0.1.
