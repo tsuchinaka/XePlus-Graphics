@@ -77,7 +77,33 @@ Browser/VideoToolbox
    segment/probability resets). XeGuC side bring-up is implemented behind
    `-wex-g15-huc` (default off, unvalidated until a boot with the arg).
 
+## Layer map (where VP9 is refused, measured 2026-12-14)
+
+- **L1 VideoToolbox matching (client process):** `VTIsHardwareDecodeSupported(VP9)`
+  and `VTDecompressionSessionCreate` fail (`-12906`, no service spawn) even
+  with `IOGVAXDecode=2` published and a proper `vpcC` format description.
+  HEVC matching additionally requires `IOGVAHEVCDecodeCapabilities`
+  (`VTIORegistryCapabilitiesKey`); VP9 string xrefs in both AppleGVA and
+  VideoToolbox images are indirect (no lea/movabs hits in either image).
+  Staged fix: XePlus publishes `IOGVAVP9DecodeCapabilities` at the
+  `-wex-vp9` admission point (`9f6631b`, on EFI, pending reboot test).
+- **L2 GVAX factory:** `GVACODEC_VTDecoder_CreateInstance` succeeds
+  standalone (in-process probe, rc=0) — not the refusal point.
+- **L3 AppleGVA:** `AVFCODEC2_CreateMediaAcceleratorInterface` succeeds
+  standalone; no VP9 stream-decoder class exists on the Intel path.
+- **L4 AVD_Create (VA driver):** reached only for H264 (lazy, first decode);
+  VP9 never arrives. Would need the companion context here.
+- **L5 HuC:** required for VP9 buffer resets (iHD); XeGuC bring-up staged
+  behind `-wex-g15-huc`, unvalidated.
+
+`gvax_factory_stub.cpp` is the L2 interception skeleton (factory
+passthrough + logging). The GVAX bundle lives on the sealed system
+volume, so installing it likely needs a Cryptex-safe route — unlike the
+`/Library/GPUBundles` VA driver. If L1 caps publication flips VT matching
+to pass, L4/L5 become the active work fronts and this stub stays unused.
+
 ## Status
 
-Skeleton only (`avd_impostor.cpp` compiles and here passes through).
-Not installed, not signed for distribution, no behavioural change.
+Skeleton only (`avd_impostor.cpp` + `gvax_factory_stub.cpp` compile and
+pass through). Not installed, not signed for distribution, no behavioural
+change.
