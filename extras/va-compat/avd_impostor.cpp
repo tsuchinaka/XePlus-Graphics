@@ -34,10 +34,29 @@ namespace {
 // Observed opts layout (disassembly of AVD_CreateAVDAccelerator, VA driver
 // file VA 0x2B903): the driver copies five Qwords from opts+0x00..0x20 into
 // a freshly allocated 0x38-byte config struct, whose +0x18 field is then
-// overwritten with the accelerator object pointer. Field semantics (which
-// Qword carries codec/profile) are not yet mapped — log-only for now.
+// overwritten with the accelerator object pointer.
+//
+// Caller-side construction mapped from AppleGVA (cache vmaddr
+// 0x7ffa0c59f7a6 function, PluginConnect flow): the stack opts struct is
+//   +0x00 u32  flagA = (this+0x44C == -1) ? -1 : 0
+//   +0x04 u32  padding (unwritten)
+//   +0x08 ptr  (this+0x44C != -1) ? &this[0x450] : NULL
+//   +0x10 u32  flagB = (this+0x44C != -1) ? -1 : 0
+//   +0x18..0x27 zeroed
+// The codec enum (this+0x428) is gate-checked in AppleGVA (ranges
+// 0x1020000+0..4 mask 0x15, 0x1040002+0..6 mask 0x45, 0x1080000+0..0x20
+// mask 0x100010117, single 0x1080080) and travels via the ctx argument
+// (3rd), not via the copied opts Qwords. Which of these ranges is VP9 is
+// not yet identified — the log probe below exists to answer that from
+// live H264 vs VP9-source attempts once installed for testing.
 struct AvdOptsProbe {
-	uint64_t qword[5];
+	uint32_t flagA;
+	uint32_t padding;
+	const void *fieldPtr;
+	uint32_t flagB;
+	uint32_t reserved14;
+	uint64_t zero18;
+	uint64_t zero20;
 };
 
 void logOpts(const void *opts) {
@@ -45,10 +64,9 @@ void logOpts(const void *opts) {
 	const AvdOptsProbe *p = static_cast<const AvdOptsProbe *>(opts);
 	FILE *f = fopen("/tmp/xeguc_avd.log", "a");
 	if (!f) return;
-	fprintf(f, "AVD_Create opts: %016llx %016llx %016llx %016llx %016llx\n",
-	        (unsigned long long)p->qword[0], (unsigned long long)p->qword[1],
-	        (unsigned long long)p->qword[2], (unsigned long long)p->qword[3],
-	        (unsigned long long)p->qword[4]);
+	fprintf(f, "AVD_Create opts: flagA=%08x ptr=%p flagB=%08x zero18=%016llx zero20=%016llx\n",
+	        p->flagA, p->fieldPtr, p->flagB,
+	        (unsigned long long)p->zero18, (unsigned long long)p->zero20);
 	fclose(f);
 }
 
