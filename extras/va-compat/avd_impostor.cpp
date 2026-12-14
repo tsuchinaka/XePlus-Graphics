@@ -133,7 +133,22 @@ extern "C" int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 	// TODO(vp9): intercept VP9 profile/config requests here, once the AVD
 	// config layout is mapped. Until then this impostor must remain a pure
 	// passthrough.
-	return g_origCreate(out, opts, ctx);
+	int rc = g_origCreate(out, opts, ctx);
+	if (rc == 0 && out && *out) {
+		// Accelerator object: +0x00 = config copy ptr, +0x08..+0x80 = the
+		// 16-entry method table (driver VAs 0x135D9..0x161C3 at build time).
+		// Dump the slots so interception can patch individual methods once
+		// their roles are identified.
+		const uint64_t *slots = static_cast<const uint64_t *>(*out);
+		FILE *f = fopen("/tmp/xeguc_avd.log", "a");
+		if (f) {
+			fprintf(f, "AVD_Create accel methods:");
+			for (int i = 0; i < 16; ++i) fprintf(f, " %016llx", (unsigned long long)slots[1 + i]);
+			fprintf(f, "\n");
+			fclose(f);
+		}
+	}
+	return rc;
 }
 
 extern "C" int AVD_DestroyAVDAccelerator(void *accel) {
