@@ -8,6 +8,15 @@
 // to stock. See README.md in this directory for the contract map and the
 // unknowns that block real VP9 interception.
 //
+// Accelerator-object internals (disassembly, 2026-12-14): after the config
+// copy, AVD_CreateAVDAccelerator fills the 0x90-byte object from template
+// tables at VA 0x754D00/0x754E20/0x754F30/0x754F50 (15/13/4/5 slots): each
+// slot gets a NULL-terminated list of 0x430-byte template blocks memcpy'd
+// in and linked via +0x428. Templates are resource descriptors (magic
+// 0x3E9/0x3EA/0x3EB/0xC0ED, pixel formats NV12/P010/rawb/Y16V) — there is
+// no per-codec factory table and no VP9 slot to hijack; interception must
+// happen at the opts/config level in AVD_CreateAVDAccelerator itself.
+//
 // Known entry points (verified by dlsym/disassembly, 2026-12-14):
 //   int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 //     - *out is NULLed first; allocates a 0x90-byte accelerator object whose

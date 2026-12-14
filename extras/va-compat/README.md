@@ -49,9 +49,16 @@ Browser/VideoToolbox
 
 1. AVD config/context object layouts (vtable slots for create-config,
    begin-frame, execute, destroy) — needs disassembly of the VA driver
-   and/or behavioural probing via a live accelerator object.
+   and/or behavioural probing via a live accelerator object. Entry mapped:
+   `AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)`
+   copies 5 Qwords from opts into a 0x38-byte config (field semantics
+   unmapped — the impostor's `/tmp/xeguc_avd.log` probe exists to map them
+   empirically from H264-vs-VP9 attempts).
 2. Whether the stock VA driver contains a usable VP9 VLD pipeline behind
    profile gating (opcode-immediate scan inconclusive; needs disassembly).
+   The create function's 15/13/4/5-entry template tables (VA 0x754D00+)
+   turned out to be per-slot resource-template lists (NV12/P010/rawb/Y16V
+   descriptors), not codec factories — there is no VP9 slot to swap.
 3. HuC authentication (iHD VP9 decode uses HuC copy packets for
    segment/probability resets). XeGuC side bring-up is implemented behind
    `-wex-g15-huc` (default off, unvalidated until a boot with the arg).
