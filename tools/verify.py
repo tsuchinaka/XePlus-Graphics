@@ -12,15 +12,17 @@ from metal_provenance import check_metal_provenance
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD_LEAF = '6de7fc5377deac4f5fe21194684f57f553c3592c'
-# The Tahoe MTL driver was deliberately re-signed with this fork's XePlus
-# Software Signing chain when the #331 compute patches landed (provenance
-# stage 'mtlcompute'); every other payload keeps the MOD leaf above.
+# The Tahoe MTL driver and Tahoe VP9 VA adapter were deliberately re-signed with
+# this fork's XePlus Software Signing chain (provenance stages 'mtlcompute' and
+# 'tahoe_vp9_adapter'); every other payload keeps the MOD leaf above.
 # macOS codesign writes the designated requirement as identifier +
 # certificate root, so the XePlus Root CA SHA-1 (from the DR string in
 # rcodesign's print-signature-info output) is the anchor to assert here,
 # where MOD-signed files assert their leaf via `certificate leaf = H"..."`.
 XEPLUS_ROOT = '2c62c2133c84a53d4637ed5845dea5dd7c213853'
 TAHOE_MTL_DRIVER = 'payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver'
+TAHOE_VA_ADAPTER = 'payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver'
+TAHOE_VA_DONOR = 'payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/AppleIntelTGLGraphicsVADriver.orig'
 APPLE_BACKEND = 'a27eaea380aee524a1972927cb44774da1affe0cea93e94c307927f38d41aaf4'
 MAGICS = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'}
 
@@ -52,19 +54,24 @@ def main():
         # adapter's input contract. Never re-sign this file.
         if path.name == 'libigc-tgl.dylib':
             assert sha == APPLE_BACKEND, path
-        if path.name in {'AppleIntelTGLCompat', 'adapter.dylib', 'TGLVA', 'P', 'CS'}:
+        rel = str(path.relative_to(ROOT))
+        if path.name in {'AppleIntelTGLCompat', 'adapter.dylib', 'TGLVA', 'P', 'CS'} or rel == TAHOE_VA_ADAPTER:
             assert b'/Users/' not in data and b'/home/' not in data, path
         run(args.rcodesign, 'verify', path)
         info = run(args.rcodesign, 'print-signature-info', path).lower()
         assert b'signature_verifies: true' in info, path
         if path.name != 'libigc-tgl.dylib':
-            rel = str(path.relative_to(ROOT))
             assert MOD_LEAF.encode() in info or (
-                rel == TAHOE_MTL_DRIVER and XEPLUS_ROOT.encode() in info), path
-        result = subprocess.run(['codesign', '--verify', '--strict', str(path)], capture_output=True)
-        # This private Mod chain is intentionally not installed in the CI trust
-        # store. CMS verification above checks it cryptographically instead.
-        assert result.returncode == 0 or b'CSSMERR_TP_NOT_TRUSTED' in result.stderr, result.stderr
+                rel in (TAHOE_MTL_DRIVER, TAHOE_VA_ADAPTER) and XEPLUS_ROOT.encode() in info), path
+        # The Tahoe VA donor was the bundle main executable before it moved to
+        # Contents/Resources/Donor; its bundle Info.plist slot cannot verify as a
+        # standalone file. Its CMS signature is checked above and the enclosing
+        # bundle seal/deep verification below covers it in place.
+        if rel != TAHOE_VA_DONOR:
+            result = subprocess.run(['codesign', '--verify', '--strict', str(path)], capture_output=True)
+            # This private Mod chain is intentionally not installed in the CI trust
+            # store. CMS verification above checks it cryptographically instead.
+            assert result.returncode == 0 or b'CSSMERR_TP_NOT_TRUSTED' in result.stderr, result.stderr
     for plist in (ROOT / 'payloads').rglob('Contents/Info.plist'):
         bundle = plist.parent.parent
         result = subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle)], capture_output=True)
@@ -97,6 +104,16 @@ def main():
     assert set(admission['device_ids']) == set(policy['device_ids'])
     for relative, sha in admission['files'].items():
         assert hashlib.sha256((ROOT / 'payloads' / relative).read_bytes()).hexdigest() == sha, relative
+    vp9 = expected['tahoe_vp9_adapter']
+    assert TAHOE_VA_ADAPTER == vp9['signed_file']
+    for relative, digest in (
+        (vp9['source_file'], vp9['source_sha256']),
+        (vp9['signed_file'], vp9['signed_sha256']),
+        (vp9['donor_file'], vp9['donor_sha256']),
+        (vp9['donor_tglva_file'], vp9['donor_tglva_sha256']),
+        (vp9['donor_p_file'], vp9['donor_p_sha256']),
+    ):
+        assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, relative
     adapter = ROOT / 'payloads/Common/Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/adapter.dylib'
     assert hashlib.sha256(adapter.read_bytes()).hexdigest() == expected['compiler_adapter']['sha256']
     gl = ROOT / 'payloads/Common/Library/GPUBundles/AppleIntelTGLGraphicsGLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsGLDriver'

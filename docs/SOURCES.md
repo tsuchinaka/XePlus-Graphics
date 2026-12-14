@@ -185,6 +185,20 @@ Threads inside an actual patch range and Mach API failures still prevent patchin
 The signed VA executable hashes are recorded in `userspace_admission.files`.
 The transfer companion and its loader are recorded in `servicing_adapters`.
 
+The Tahoe VA bundle additionally ships the signed VP9 adapter
+`Contents/MacOS/AppleIntelTGLGraphicsVADriver` described in
+[`extras/va-compat/README.md`](../extras/va-compat/README.md). It preserves the
+original Tiger Lake VA driver and its `TGLVA`/`P` companions byte-identically
+under `Contents/Resources/Donor/`, keeps them for H.264/HEVC sessions, and routes
+VP9 sessions to a twin accelerator from Tahoe's system Ice Lake VA driver with
+Gen11-to-Gen12 HCP batch conversion. The adapter is signed with the XePlus
+Software Signing chain preserving identifier `com.apple.AppleIntelTGLGraphicsVADriver`;
+the enclosing bundle is sealed with the same chain. The donor hashes, source
+hash and signed output hash are recorded under `tahoe_vp9_adapter` in
+`payload-provenance.json`. The approach follows NootedYellow `tools/nyva`
+(umeow0716, Thou Shalt Not Profit License 1.0). Other OS payloads retain their
+original VA drivers.
+
 The original Apple-signed `libigc-tgl.dylib` must remain byte-for-byte unchanged:
 the adapter checks its complete file hash. The verifier enforces that identity.
 No distribution of original installation media is needed to assemble this pkg.

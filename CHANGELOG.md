@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Add hardware VP9 decode support on Tahoe through a signed VA-driver adapter that keeps the original Tiger Lake VA driver for H.264/HEVC and routes VP9 sessions to Tahoe's system Ice Lake VA driver with Gen12 HCP command conversion.
+
 ### Fixed
 
 - Clear per-user Metal shader caches (`com.apple.metal`, `com.apple.metalfe`, `com.apple.gpuarchiver`) for `_windowserver` and the console user during macOS Installer `postinstall` so shaders rebuild cleanly for the updated graphics bundles after reboot.

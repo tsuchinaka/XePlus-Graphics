@@ -4,6 +4,18 @@
 <dict>
 	<key>files</key>
 	<dict>
+		<key>Resources/Donor/AppleIntelTGLGraphicsVADriver.orig</key>
+		<data>
+		szKpIL/Pi+M8E//zEWP7dB3EK00=
+		</data>
+		<key>Resources/Donor/P</key>
+		<data>
+		BjxTlGOKtPuIN1Ur3SND3wVVFS0=
+		</data>
+		<key>Resources/Donor/TGLVA</key>
+		<data>
+		pspmmAKtDtiWAa/4W3lWBv9K6HE=
+		</data>
 		<key>version.plist</key>
 		<data>
 		0N46ekO0Mm8D5TSHZhUCTXMAbnk=
@@ -28,6 +40,27 @@
 			</data>
 			<key>requirement</key>
 			<string>certificate leaf = H"6de7fc5377deac4f5fe21194684f57f553c3592c"</string>
+		</dict>
+		<key>Resources/Donor/AppleIntelTGLGraphicsVADriver.orig</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			PrGVkdiwDIR3HzBV8zxHZcM5Fr9W6iAyg96eb+Khz/0=
+			</data>
+		</dict>
+		<key>Resources/Donor/P</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			r8rXF4RkeR7x0ASfytRqjciwxq9xdsnHDAUko4CHnko=
+			</data>
+		</dict>
+		<key>Resources/Donor/TGLVA</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			OQmRs6BGfA+YmSuQ4uxksCGLVR0zSPxUzAPfFar0ZQA=
+			</data>
 		</dict>
 		<key>version.plist</key>
 		<dict>
