@@ -43,12 +43,14 @@ namespace {
 //   +0x08 ptr  (this+0x44C != -1) ? &this[0x450] : NULL
 //   +0x10 u32  flagB = (this+0x44C != -1) ? -1 : 0
 //   +0x18..0x27 zeroed
-// The codec enum (this+0x428) is gate-checked in AppleGVA (ranges
-// 0x1020000+0..4 mask 0x15, 0x1040002+0..6 mask 0x45, 0x1080000+0..0x20
-// mask 0x100010117, single 0x1080080) and travels via the ctx argument
-// (3rd), not via the copied opts Qwords. Which of these ranges is VP9 is
-// not yet identified — the log probe below exists to answer that from
-// live H264 vs VP9-source attempts once installed for testing.
+// The field at this+0x428 that PluginConnect range-gates is the GPU
+// *family* ID (0x1080000 | familyBits: HD4000=2, HD5000=4, BDW=8, SKL=0x10,
+// KBL=0x20, ICL=0x80 — from legacy __DATA family->bundle descriptor tables;
+// TGL is absent there and selected via the modern IOAccel path, likely
+// sharing ICL's 0x80 bit behind the single-value 0x1080080 accept).
+// Codec selection itself travels via the ctx argument (3rd), not via the
+// copied opts Qwords — the log probe below exists to map it from live
+// create attempts once installed for testing.
 struct AvdOptsProbe {
 	uint32_t flagA;
 	uint32_t padding;

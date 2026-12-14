@@ -59,6 +59,13 @@ Browser/VideoToolbox
    The create function's 15/13/4/5-entry template tables (VA 0x754D00+)
    turned out to be per-slot resource-template lists (NV12/P010/rawb/Y16V
    descriptors), not codec factories — there is no VP9 slot to swap.
+   Likewise the PluginConnect "codec" gate on `this+0x428` is really a
+   GPU-family allowlist (`0x1080000 | familyBits`, families HD4000..ICL
+   from legacy `__DATA` descriptor tables; TGL absent there and selected
+   via the modern IOAccel path, likely sharing ICL's 0x80 bit behind the
+   single-value `0x1080080` accept). Codec choice lives in the ctx
+   argument to `AVD_CreateAVDAccelerator`, to be mapped via the impostor's
+   opts logger on a test install.
 3. HuC authentication (iHD VP9 decode uses HuC copy packets for
    segment/probability resets). XeGuC side bring-up is implemented behind
    `-wex-g15-huc` (default off, unvalidated until a boot with the arg).
