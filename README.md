@@ -2,7 +2,7 @@
 
 # XePlus-Graphics
 
-Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.0.1`), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6` base, released as **XePlus-Graphics `0.0.1`**). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
+Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.0.4`), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6` base, released as **XePlus-Graphics `0.0.2`**). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
 
@@ -14,7 +14,7 @@ Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.
 
 - **Tahoe VP9 hardware decode:** the signed Tahoe VA bundle adapter keeps the original Tiger Lake VA driver for H.264/HEVC and routes VP9 sessions to Tahoe's system Ice Lake VA driver, converting Gen11 HCP command batches to Gen12 and appending the VP9 template entry to the accelerator description. VideoToolbox reports `VTIsHardwareDecodeSupported(VP9) = true` after `VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)`. Source and signing notes are in [`extras/va-compat/`](extras/va-compat/README.md).
 - **Tahoe MTL compute patches (#331, provenance stage `mtlcompute`):** binding-table prefetch count 0, `STATE_BASE_ADDRESS` programmed in 3D mode with state/constant/texture/instruction cache invalidate after SBA, SBA emitted on every compute dispatch, fused Winograd fp16 variants excluded. Applied byte-verified by [`extras/mtl-compat/patch_mtl_compute.py`](extras/mtl-compat/patch_mtl_compute.py) and re-signed with the XePlus Software Signing chain (never ad-hoc inside GPUBundles); live-validated on the HP 240 G8 (compat checks 11/11, parallel-compute storm clean with `recoveryCount=0`). All other OS payloads remain byte-identical to the upstream `counter` stage.
-- Full suite passes with real `rcodesign` (`python3 tools/test.py dist/XePlus-Graphics-0.0.1.pkg`): 58 signed Mach-O files verified, 560 reconstructed payload files.
+- Full suite passes with real `rcodesign` (`python3 tools/test.py dist/XePlus-Graphics-0.0.2.pkg`): 58 signed Mach-O files verified, 560 reconstructed payload files.
 
 ## What's different from upstream
 
@@ -23,11 +23,11 @@ Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.
 
 ## Requirements & install
 
-- OpenCore with **Lilu 1.7.2+**, matching [XePlus](https://github.com/tsuchinaka/XePlus) (`0.0.1`), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext`.
+- OpenCore with **Lilu 1.7.2+**, matching [XePlus](https://github.com/tsuchinaka/XePlus) (`0.0.4`), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext`.
 - `csr-active-config = 03080000` (`0x803`). Full SIP is not supported.
 - macOS Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), or Tahoe (`26.7+`).
 
-Run `XePlus-Graphics-0.0.1.pkg` on macOS and reboot. For a clean install before Setup Assistant, place `AutoPkg-Assets.pkg` in `Library/Packages/` on your macOS USB installer with `AutoPkgInstaller 1.0.4` and `csr-active-config = 030A0000` (`0xA03`).
+Run `XePlus-Graphics-0.0.2.pkg` on macOS and reboot. For a clean install before Setup Assistant, place `AutoPkg-Assets.pkg` in `Library/Packages/` on your macOS USB installer with `AutoPkgInstaller 1.0.4` and `csr-active-config = 030A0000` (`0xA03`).
 
 To uninstall:
 
@@ -41,7 +41,7 @@ Needs macOS, Xcode CLT, and Python 3.10+ (plus Node.js and `rcodesign` 0.29.0 fo
 
 ```sh
 python3 tools/build.py
-python3 tools/test.py dist/XePlus-Graphics-0.0.1.pkg
+python3 tools/test.py dist/XePlus-Graphics-0.0.2.pkg
 ```
 
 Pass `--autopkg` to build `dist/autopkg/AutoPkg-Assets.pkg`.

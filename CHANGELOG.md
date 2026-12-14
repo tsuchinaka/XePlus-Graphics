@@ -1,14 +1,32 @@
 # Changelog
 
-## Unreleased
+## 0.0.2
+
+Use with XePlus 0.0.4.
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
+### Highlights
+
+- **Tahoe VP9 hardware decode:** the Tahoe VA bundle routes VP9 sessions to Tahoe's system Ice Lake VA driver with Gen11-to-Gen12 HCP conversion while keeping the original Tiger Lake VA driver for H.264/HEVC.
+- **Tahoe Metal compute stability:** the Tahoe MTL driver carries the WhateverXe #331/#239 compute patches in the `mtlcompute` provenance stage, re-signed with the XePlus Software Signing chain.
+- **Cleaner driver upgrades:** the installer clears per-user Metal shader caches so shaders rebuild against the updated bundles.
 
 ### Added
 
-- Add hardware VP9 decode support on Tahoe through a signed VA-driver adapter that keeps the original Tiger Lake VA driver for H.264/HEVC and routes VP9 sessions to Tahoe's system Ice Lake VA driver with Gen12 HCP command conversion.
+- Add hardware VP9 decode support on Tahoe through a signed VA-driver adapter: the original Tiger Lake VA driver remains the donor for H.264/HEVC, while VP9 sessions route to Tahoe's system Ice Lake VA driver with Gen11-to-Gen12 HCP command conversion and an appended VP9 template entry. VideoToolbox reports `VTIsHardwareDecodeSupported(VP9) = true` after `VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)`. The adapter checks the tested AppleGVA and Ice Lake driver builds and falls back to the stock Tiger Lake driver otherwise.
+- Apply WhateverXe #331/#239 Metal compute patches to the Tahoe MTL driver (`mtlcompute` provenance stage): binding-table prefetch count 0, `STATE_BASE_ADDRESS` in 3D mode with cache invalidate after SBA, SBA emitted on every compute dispatch, and fused Winograd fp16 variants excluded. Re-signed with the XePlus Software Signing chain; all other OS payloads remain byte-identical to upstream.
 
 ### Fixed
 
 - Clear per-user Metal shader caches (`com.apple.metal`, `com.apple.metalfe`, `com.apple.gpuarchiver`) for `_windowserver` and the console user during macOS Installer `postinstall` so shaders rebuild cleanly for the updated graphics bundles after reboot.
+
+### Compatibility & notes
+
+- Use with XePlus 0.0.4. Hardware VP9 decode on Tahoe also requires boot-arg `-wex-vp9` (which publishes the VP9 decode capabilities from XePlus) and supplemental decoder registration (`VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)`).
+- The Tahoe VP9 adapter was validated with AppleGVA 113.56 and system Ice Lake VA driver 24.5.9 (`25G342`); on other builds it falls back to the untouched Tiger Lake donor driver for H.264/HEVC (VP9 disabled).
+- VP9 testing covered 8-bit profile 0 4:2:0 content; 10-bit profile 2 is advertised but untested, and live Safari GUI playback has not been separately verified.
+- All non-Tahoe OS payloads remain byte-identical to the upstream `0.4.6` signed payloads; the Tahoe MTL and VA bundles carry the XePlus changes above.
 
 ## 0.0.1
 
