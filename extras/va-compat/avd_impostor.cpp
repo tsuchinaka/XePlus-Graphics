@@ -36,6 +36,16 @@
 // trampolines that inspect codec/context args and route VP9 to the
 // companion implementation, everything else to the originals).
 //
+// Live evidence (2026-12-14 capture through an always-hook test build,
+// rolled back after): during a full H264 AVAssetReader decode the ONLY
+// table slot called was +0x18, exactly once at context creation:
+//   args: this, gpuVA(packed, aperture 0x7000_00000000), 1, ptr, handle,
+//         ptr, ptr, 0
+// Slots +0x58 (Schedule) and +0x78/+0x80 (params) were never called in
+// the decode path — submission bypasses the table via IOAccel resources
+// from the accelerator object. AVD_Create itself is lazy (first decode,
+// not session creation) and cached per service process.
+//
 // Known entry points (verified by dlsym/disassembly, 2026-12-14):
 //   int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 //     - *out is NULLed first; allocates a 0x90-byte accelerator object whose
@@ -47,6 +57,7 @@
 #include <os/log.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string>
 
 namespace {
@@ -141,6 +152,59 @@ bool loadOrig() {
 	return g_origCreate && g_origDestroy;
 }
 
+// Capture trampolines for the classified slots (see README slot map):
+// +0x18 CreateContext-class, +0x58 ScheduleAVDCommands,
+// +0x78 SetDriverParameter, +0x80 GetDriverParameter. Installed only when
+// XEGUC_AVD_HOOKS=1 is present in the VSDecoderXPCService environment
+// (launchctl setenv before starting a capture, unset after): each logs its
+// first 8 integer/pointer args and forwards verbatim. Method signatures
+// are not yet mapped, so arg types are treated as opaque uintptr_t —
+// adequate for layout discovery, not for production interception.
+using GenericFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+GenericFn g_orig18 = nullptr, g_orig58 = nullptr, g_orig78 = nullptr, g_orig80 = nullptr;
+
+void logCall(const char *name, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+             uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+	FILE *f = fopen("/tmp/xeguc_avd.log", "a");
+	if (!f) return;
+	fprintf(f, "%s args: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n", name,
+	        (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+	        (unsigned long long)a3, (unsigned long long)a4, (unsigned long long)a5,
+	        (unsigned long long)a6, (unsigned long long)a7);
+	fclose(f);
+}
+
+uintptr_t hook18(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+	logCall("slot+0x18", a0, a1, a2, a3, a4, a5, a6, a7);
+	return g_orig18(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+uintptr_t hook58(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+	logCall("slot+0x58", a0, a1, a2, a3, a4, a5, a6, a7);
+	return g_orig58(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+uintptr_t hook78(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+	logCall("slot+0x78", a0, a1, a2, a3, a4, a5, a6, a7);
+	return g_orig78(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+uintptr_t hook80(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+	logCall("slot+0x80", a0, a1, a2, a3, a4, a5, a6, a7);
+	return g_orig80(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+void installHooks(void *accel) {
+	if (!accel || !getenv("XEGUC_AVD_HOOKS")) return;
+	uint64_t *slots = static_cast<uint64_t *>(accel);
+	auto hook = [&](int qwordIndex, GenericFn tramp, GenericFn *orig) {
+		if (!*orig) *orig = reinterpret_cast<GenericFn>(slots[qwordIndex]);
+		slots[qwordIndex] = reinterpret_cast<uint64_t>(reinterpret_cast<void *>(tramp));
+	};
+	hook(3, &hook18, &g_orig18);    // accel+0x18
+	hook(11, &hook58, &g_orig58);   // accel+0x58
+	hook(15, &hook78, &g_orig78);   // accel+0x78
+	hook(16, &hook80, &g_orig80);   // accel+0x80
+}
+
 }  // namespace
 
 extern "C" int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx) {
@@ -166,6 +230,7 @@ extern "C" int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 			fprintf(f, "\n");
 			fclose(f);
 		}
+		installHooks(*out);
 	}
 	return rc;
 }
