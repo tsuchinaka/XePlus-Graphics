@@ -1,0 +1,62 @@
+# va-compat — AVD VA-driver companion (WIP skeleton)
+
+Goal: hardware VP9 decode on Tiger Lake (`8086:9A78`) under macOS, where
+VideoToolbox currently reports `VTIsHardwareDecodeSupported(VP9) = false`
+(measured; H264/HEVC are true). Linux iHD decodes VP9 on VCS0 on the same
+silicon.
+
+## Architecture (planned, mirroring the Metal impostor in `mtl-compat/`)
+
+Replace `/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver`
+with this impostor dylib via the AMFIAnchor `wxeg4` trust gates (see
+`mtl-compat/install-mtl-compat.sh`). The original binary sits beside it as
+`impostor_orig.dylib`; unknown/new requests delegate to it. VP9 requests are
+intercepted and serviced by the Gen12 HCP builders in `../media-compat/`
+(audited against iHD, see that directory's README).
+
+## Contract map (measured 2026-12-14)
+
+Call chain for hardware decode on this stack:
+
+```
+Browser/VideoToolbox
+  -> VTDecoderXPCService
+     -> AppleGVAVPXDecoder (plug-in; gated by IORegistryRequiredKey
+        "IOGVAXDecode"; factory GVACODEC_VTDecoder_CreateInstance)
+        -> AppleGVA (C++, dynamic resolution only)
+           -> dlsym("AVD_CreateAVDAccelerator") on the VA driver bundle
+              -> IOAccel (kernel accelerator)
+```
+
+- AppleGVA exports only the AVF C API (`_AVFCODEC_*`, `_AVFPixelProcess_*` —
+  full list in `XePlus-Lab/research/applegva-symbols.txt`, extracted by
+  `XePlus-Lab/tools/cacheparse.py` parsing the cryptex dyld cache).
+  It imports **no** AVD/IOAccel symbols statically (355 undefined checked);
+  everything GPU is resolved dynamically.
+- There is **no VP9 stream-decoder class** in AppleGVA on Intel (classes are
+  H264/MPEG/VC1) and the GPU publishes no `IOGVAVP9Decode` /
+  `IOGVAVP9DecodeCapabilities` registry keys (the Apple-Silicon path).
+  Codec-specific registry admission in XePlus (`-wex-vp9` →
+  `IOGVAXDecode=2`) is measured insufficient on its own (2026-12-14 boot test).
+- VA driver exports (dlsym-verified): `AVD_CreateAVDAccelerator`,
+  `AVD_DestroyAVDAccelerator`. Disassembly (file VA 0x2B903): signature
+  `int (void **out, const void *opts, void *ctx)`; `*out` NULLed first,
+  a 0x90-byte accelerator object is allocated whose first field points to a
+  0x38-byte copy of `opts[0..0x28)`; returns 7 on allocation failure.
+  Its AVD strings are encoder/VPE contexts — no decode-config surface found.
+
+## Unknowns blocking real interception
+
+1. AVD config/context object layouts (vtable slots for create-config,
+   begin-frame, execute, destroy) — needs disassembly of the VA driver
+   and/or behavioural probing via a live accelerator object.
+2. Whether the stock VA driver contains a usable VP9 VLD pipeline behind
+   profile gating (opcode-immediate scan inconclusive; needs disassembly).
+3. HuC authentication (iHD VP9 decode uses HuC copy packets for
+   segment/probability resets). XeGuC side bring-up is implemented behind
+   `-wex-g15-huc` (default off, unvalidated until a boot with the arg).
+
+## Status
+
+Skeleton only (`avd_impostor.cpp` compiles and here passes through).
+Not installed, not signed for distribution, no behavioural change.
