@@ -17,9 +17,31 @@
 // AppleGVA resolves both by plain name via dlsym on this bundle's handle.
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string>
 
 namespace {
+
+// Observed opts layout (disassembly of AVD_CreateAVDAccelerator, VA driver
+// file VA 0x2B903): the driver copies five Qwords from opts+0x00..0x20 into
+// a freshly allocated 0x38-byte config struct, whose +0x18 field is then
+// overwritten with the accelerator object pointer. Field semantics (which
+// Qword carries codec/profile) are not yet mapped — log-only for now.
+struct AvdOptsProbe {
+	uint64_t qword[5];
+};
+
+void logOpts(const void *opts) {
+	if (!opts) return;
+	const AvdOptsProbe *p = static_cast<const AvdOptsProbe *>(opts);
+	FILE *f = fopen("/tmp/xeguc_avd.log", "a");
+	if (!f) return;
+	fprintf(f, "AVD_Create opts: %016llx %016llx %016llx %016llx %016llx\n",
+	        (unsigned long long)p->qword[0], (unsigned long long)p->qword[1],
+	        (unsigned long long)p->qword[2], (unsigned long long)p->qword[3],
+	        (unsigned long long)p->qword[4]);
+	fclose(f);
+}
 
 using CreateFn = int (*)(void **out, const void *opts, void *ctx);
 using DestroyFn = int (*)(void *accel);
@@ -51,10 +73,13 @@ bool loadOrig() {
 
 extern "C" int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx) {
 	if (!loadOrig() || !g_origCreate) return 7;
-	// TODO(vp9): inspect the config in opts (first 0x28 bytes are copied by
-	// the original driver) and intercept VP9 profile/config requests here,
-	// once the AVD config layout is mapped from AppleGVA. Until then this
-	// impostor must remain a pure passthrough.
+	// Debug aid (remove before any distribution): record the opts Qwords
+	// AppleGVA passes so the codec/config fields can be mapped empirically
+	// by contrasting H264 vs VP9 session attempts.
+	logOpts(opts);
+	// TODO(vp9): intercept VP9 profile/config requests here, once the AVD
+	// config layout is mapped. Until then this impostor must remain a pure
+	// passthrough.
 	return g_origCreate(out, opts, ctx);
 }
 
