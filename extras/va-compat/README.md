@@ -82,16 +82,20 @@ Browser/VideoToolbox
 - **L1 VideoToolbox matching (client process):** `VTIsHardwareDecodeSupported(VP9)`
   and `VTDecompressionSessionCreate` fail (`-12906`, no service spawn) even
   with `IOGVAXDecode=2` published and a proper `vpcC` format description.
-  Disassembly (VideoToolbox cache image): the exported selector thunks into
-  a matching engine that (a) allowlists codec subtypes including `vp09`
-  and `qvp9` explicitly, and (b) gates a fast path on two init-once global
-  bytes, falling back to a string-compare + predicate path through the
-  caller-built matching-options struct. The `IOGVAVP9Decode*` strings in
-  AppleGVA's cstring have no direct lea/movabs/data xrefs in either image
-  (indirect/data-driven lookup). Staged fix: XePlus publishes
-  `IOGVAVP9DecodeCapabilities` at the `-wex-vp9` admission point
-  (`9f6631b`, on EFI, pending reboot test) — if VT still refuses after
-  caps, the fallback compare path is the next exact locus to map.
+  Exact mechanism (disassembly + runtime readback): the matching engine's
+  factory enumeration special-cases vp09/qvp9 — when gate byte
+  `0x7ff843e44f40 == 0` it requires BOOL option
+  **`AllowAlternateDecoderSelection`** in the matching options, else
+  returns `-12906` with zero factories. The gate setter is dead code on
+  Intel (its sentinel initializes to 0, never -1; no callers in the image;
+  runtime readback confirms both gate bytes stay 0 in client processes
+  even after successful H264 sessions). `VTIsHardwareDecodeSupported`
+  never sets the option, and browsers creating sessions don't either —
+  so VP9 hardware matching is closed on Intel by design, independent of
+  registry caps. Passing the option manually (probe) moves failure to
+  L3. The subtype allowlist itself includes vp09/qvp9 explicitly.
+  Staged caps publication (`9f6631b`) therefore likely does **not** flip
+  `VTIsHardwareDecodeSupported`; its role is the downstream L3 check.
 - **L2 GVAX factory:** `GVACODEC_VTDecoder_CreateInstance` succeeds
   standalone (in-process probe, rc=0) — not the refusal point.
 - **L3 AppleGVA:** `AVFCODEC2_CreateMediaAcceleratorInterface` succeeds

@@ -35,6 +35,17 @@
 // +0x20 and +0x58 in the returned object (save originals, install
 // trampolines that inspect codec/context args and route VP9 to the
 // companion implementation, everything else to the originals).
+
+//
+// L1 note (VideoToolbox matching, measured): client-side enumeration for
+// vp09/qvp9 requires the AllowAlternateDecoderSelection matching option
+// (gate byte 0x44f40 stays 0 on Intel - its setter is dead code, sentinel
+// initializes to 0, verified by runtime readback). Neither
+// VTIsHardwareDecodeSupported nor browsers set it, so VP9 session
+// creation normally never reaches this driver. The impostor only
+// becomes relevant once matching passes: AppleGVA then checks
+// IOGVAVP9DecodeCapabilities (published by XePlus under -wex-vp9)
+// before calling AVD_CreateAVDAccelerator here.
 //
 // Live evidence (2026-12-14 capture through an always-hook test build,
 // rolled back after): during a full H264 AVAssetReader decode the ONLY
