@@ -25,6 +25,7 @@
 //   int AVD_DestroyAVDAccelerator(void *accel)
 // AppleGVA resolves both by plain name via dlsym on this bundle's handle.
 #include <dlfcn.h>
+#include <os/log.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string>
@@ -61,15 +62,38 @@ struct AvdOptsProbe {
 	uint64_t zero20;
 };
 
-void logOpts(const void *opts) {
-	if (!opts) return;
-	const AvdOptsProbe *p = static_cast<const AvdOptsProbe *>(opts);
-	FILE *f = fopen("/tmp/xeguc_avd.log", "a");
-	if (!f) return;
-	fprintf(f, "AVD_Create opts: flagA=%08x ptr=%p flagB=%08x zero18=%016llx zero20=%016llx\n",
-	        p->flagA, p->fieldPtr, p->flagB,
-	        (unsigned long long)p->zero18, (unsigned long long)p->zero20);
-	fclose(f);
+os_log_t g_log = nullptr;
+
+void logOpts(const void *opts, const void *ctx) {
+	if (!g_log) g_log = os_log_create("com.tsuchinaka.xegucavd", "create");
+	if (opts) {
+		const AvdOptsProbe *p = static_cast<const AvdOptsProbe *>(opts);
+		os_log_info(g_log, "AVD_Create opts: flagA=%{public}08x ptr=%{public}p flagB=%{public}08x zero18=%{public}016llx zero20=%{public}016llx",
+		            p->flagA, p->fieldPtr, p->flagB,
+		            (unsigned long long)p->zero18, (unsigned long long)p->zero20);
+		FILE *f = fopen("/tmp/xeguc_avd.log", "a");
+		if (f) {
+			fprintf(f, "AVD_Create opts: flagA=%08x ptr=%p flagB=%08x zero18=%016llx zero20=%016llx\n",
+			        p->flagA, p->fieldPtr, p->flagB,
+			        (unsigned long long)p->zero18, (unsigned long long)p->zero20);
+			fclose(f);
+		}
+	}
+	if (ctx) {
+		const uint64_t *q = static_cast<const uint64_t *>(ctx);
+		os_log_info(g_log, "AVD_Create ctx : %{public}016llx %{public}016llx %{public}016llx %{public}016llx %{public}016llx %{public}016llx",
+		            (unsigned long long)q[0], (unsigned long long)q[1],
+		            (unsigned long long)q[2], (unsigned long long)q[3],
+		            (unsigned long long)q[4], (unsigned long long)q[5]);
+		FILE *f = fopen("/tmp/xeguc_avd.log", "a");
+		if (f) {
+			fprintf(f, "AVD_Create ctx : %016llx %016llx %016llx %016llx %016llx %016llx\n",
+			        (unsigned long long)q[0], (unsigned long long)q[1],
+			        (unsigned long long)q[2], (unsigned long long)q[3],
+			        (unsigned long long)q[4], (unsigned long long)q[5]);
+			fclose(f);
+		}
+	}
 }
 
 using CreateFn = int (*)(void **out, const void *opts, void *ctx);
@@ -105,7 +129,7 @@ extern "C" int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 	// Debug aid (remove before any distribution): record the opts Qwords
 	// AppleGVA passes so the codec/config fields can be mapped empirically
 	// by contrasting H264 vs VP9 session attempts.
-	logOpts(opts);
+	logOpts(opts, ctx);
 	// TODO(vp9): intercept VP9 profile/config requests here, once the AVD
 	// config layout is mapped. Until then this impostor must remain a pure
 	// passthrough.
