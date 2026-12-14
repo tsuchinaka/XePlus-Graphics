@@ -135,7 +135,26 @@ int main(void) {
             printf("Render PSO SPI option 0x40003 (AppleMetalOpenGLRenderer) sanitizer: PASS\n");
         }
 
-        printf("ALL 11 METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
+        {
+            dispatch_group_t group = dispatch_group_create();
+            __block int fails = 0;
+            for (int i = 0; i < 4; i++) {
+                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSError *cerr = nil;
+                    NSString *csrc = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { if (gid == 0) o[0] = %d; }\n", 10 + i];
+                    id<MTLLibrary> clib = [dev newLibraryWithSource:csrc options:nil error:&cerr];
+                    if (!clib) __atomic_add_fetch(&fails, 1, __ATOMIC_RELAXED);
+                });
+            }
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            if (fails) {
+                fprintf(stderr, "FAIL: parallel library compiles %d\n", fails);
+                return 9;
+            }
+            printf("Parallel library compiles 4/4: PASS\n");
+        }
+
+        printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
     }
     return 0;
 }

@@ -10,6 +10,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #import <mach/mach_time.h>
@@ -17,6 +18,8 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
+#import "wxeg4_compile_queue.h"
 
 typedef void (*SetBufFn)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger);
 typedef void (*SetOffFn)(id, SEL, NSUInteger, NSUInteger);
@@ -25,23 +28,62 @@ typedef void (*SetBufsFn)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, NS
 
 static BOOL (*orig_supportsDynamicAttributeStride)(id, SEL) = NULL;
 static NSString *(*orig_deviceName)(id, SEL) = NULL;
+static id (*orig_newLibraryWithSource)(id, SEL, NSString *, MTLCompileOptions *, NSError **) = NULL;
+static void (*orig_newLibraryWithSourceAsync)(id, SEL, NSString *, MTLCompileOptions *, id) = NULL;
 static id (*orig_newComputePSO)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **) = NULL;
 static void (*orig_newComputePSOAsync)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, id) = NULL;
 static id (*orig_newRenderPSOSimple)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) = NULL;
 static id (*orig_newRenderPSO)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **) = NULL;
 static void (*orig_newRenderPSOSimpleAsync)(id, SEL, MTLRenderPipelineDescriptor *, id) = NULL;
 static void (*orig_newRenderPSOAsync)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id) = NULL;
+static void (*orig_cmdBufDidComplete)(id, SEL, unsigned long long, unsigned long long, NSError *) = NULL;
+static id (*orig_newTexWithDesc)(id, SEL, MTLTextureDescriptor *) = NULL;
+static id (*orig_newTexWithDescIOSurface)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger) = NULL;
 static NSString *gResolvedDeviceName = nil;
+static uint64_t gWxeg4ErrLogCount = 0;
+static uint64_t gWxeg4IOSurfTexLogCount = 0;
 
-// Per-process gate for synchronous PSO creation plus slow-PSO telemetry.
-// MTLCompilerService already serializes build requests on its own serial
-// queue and adapter.dylib holds _xe_air_lock only around its LLVM AIR
-// translation, so this gate does not change either. It only stops one
-// client process from stacking synchronous PSO creations on top of each
-// other (each one waits for the service anyway).
+static void wxeg4LogError(const char *tag, NSError *err, unsigned long long extra) {
+    uint64_t n = __atomic_add_fetch(&gWxeg4ErrLogCount, 1, __ATOMIC_RELAXED);
+    if (n > 48) return;
+    NSLog(@"[wxeg4-err] #%llu %s extra=0x%llx err=%@",
+          (unsigned long long)n, tag, extra, err ? [err localizedDescription] : @"(nil)");
+}
+
+static void wxeg4LogTexture(const char *tag, MTLTextureDescriptor *desc, IOSurfaceRef surf, NSUInteger plane, id res, BOOL isErr) {
+    uint64_t n = isErr
+        ? __atomic_add_fetch(&gWxeg4ErrLogCount, 1, __ATOMIC_RELAXED)
+        : __atomic_add_fetch(&gWxeg4IOSurfTexLogCount, 1, __ATOMIC_RELAXED);
+    if (isErr ? (n > 48) : (n > 12)) return;
+    long long comp = -1;
+    if (desc && [desc respondsToSelector:@selector(compressionType)]) {
+        comp = ((long long (*)(id, SEL))objc_msgSend)(desc, @selector(compressionType));
+    }
+    NSLog(@"[%s] #%llu proc=%s tex=%p fmt=%lu type=%lu %lux%lu stor=%lu usage=0x%lx comp=%lld surf=0x%x(pf=0x%x) plane=%lu",
+          isErr ? "wxeg4-err" : "wxeg4-tex", (unsigned long long)n,
+          getprogname() ? getprogname() : "?", res,
+          desc ? (unsigned long)desc.pixelFormat : 0UL,
+          desc ? (unsigned long)desc.textureType : 0UL,
+          desc ? (unsigned long)desc.width : 0UL,
+          desc ? (unsigned long)desc.height : 0UL,
+          desc ? (unsigned long)desc.storageMode : 0UL,
+          desc ? (unsigned long)desc.usage : 0UL,
+          comp,
+          surf ? (unsigned)IOSurfaceGetID(surf) : 0U,
+          surf ? (unsigned)IOSurfaceGetPixelFormat(surf) : 0U,
+          (unsigned long)plane);
+}
+
+// Caps how many synchronous pipeline builds this process parks on the
+// compiler at once. Each build is submitted through Metal's async entry
+// point, then the caller waits on its own thread. That leaves
+// com.apple.MTLCompilerConnectionQueue free to accept the next job instead
+// of holding it inside xpc_connection_send_message_with_reply_sync.
+// adapter.dylib's _xe_air_lock stays inside each MTLCompilerService.
 static dispatch_semaphore_t gWxeg4PsoGate = NULL;
 static mach_timebase_info_data_t gWxeg4Timebase;
 static uint64_t gWxeg4PsoSyncCount = 0;
+static uint64_t gWxeg4CompileOverlap = 0;
 static uint64_t gWxeg4PsoSanitizedCount = 0;
 static uint64_t gWxeg4PsoSlowCount = 0;
 static uint64_t gWxeg4PsoTotalNs = 0;
@@ -77,9 +119,11 @@ static void wxeg4PsoRecord(uint64_t startNs, const char *kind) {
             uint64_t total = __atomic_load_n(&gWxeg4PsoSyncCount, __ATOMIC_RELAXED);
             uint64_t savedNs = __atomic_load_n(&gWxeg4PsoTotalNs, __ATOMIC_RELAXED);
             uint64_t sanitized = __atomic_load_n(&gWxeg4PsoSanitizedCount, __ATOMIC_RELAXED);
-            NSLog(@"[wxeg4] slow %s PSO %.1f ms (sync=%llu slow=%llu sanitized=%llu total=%.1f s max=%.1f ms)",
+            NSLog(@"[wxeg4] slow %s PSO %.1f ms (sync=%llu slow=%llu sanitized=%llu overlap=%llu total=%.1f s max=%.1f ms)",
                   kind, dt / 1e6, (unsigned long long)total, (unsigned long long)slow,
-                  (unsigned long long)sanitized, savedNs / 1e9,
+                  (unsigned long long)sanitized,
+                  (unsigned long long)__atomic_load_n(&gWxeg4CompileOverlap, __ATOMIC_RELAXED),
+                  savedNs / 1e9,
                   __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED) / 1e6);
         }
     }
@@ -243,6 +287,99 @@ static inline MTLPipelineOption sanitizePipelineOptions(id dev, MTLPipelineOptio
     return opts & ~kUnsupportedSpiBit;
 }
 
+typedef struct {
+    id object;
+    id reflection;
+    NSError *error;
+    dispatch_semaphore_t done;
+    uint32_t fired;
+} Wxeg4CompileSlot;
+
+static void wxeg4SlotInit(Wxeg4CompileSlot *slot) {
+    slot->object = nil;
+    slot->reflection = nil;
+    slot->error = nil;
+    slot->fired = 0;
+    slot->done = dispatch_semaphore_create(0);
+}
+static void wxeg4SlotFinish(Wxeg4CompileSlot *slot, id object, id reflection, NSError *error) {
+    if (__atomic_exchange_n(&slot->fired, 1, __ATOMIC_ACQ_REL)) return;
+    if (object) slot->object = [object retain];
+    if (reflection) slot->reflection = [reflection retain];
+    if (error) slot->error = [error retain];
+    dispatch_semaphore_signal(slot->done);
+}
+static void wxeg4SlotWait(Wxeg4CompileSlot *slot) {
+    dispatch_semaphore_wait(slot->done, DISPATCH_TIME_FOREVER);
+    dispatch_release(slot->done);
+    slot->done = nil;
+}
+static void wxeg4SlotPublish(Wxeg4CompileSlot *slot, NSError **err, id *reflectionOut) {
+    if (err) *err = [slot->error autorelease];
+    else [slot->error release];
+    slot->error = nil;
+    if (reflectionOut) {
+        *reflectionOut = [slot->reflection autorelease];
+        slot->reflection = nil;
+    } else {
+        [slot->reflection release];
+        slot->reflection = nil;
+    }
+}
+static inline BOOL wxeg4OverlapCompile(const void *asyncImp) {
+    if (!asyncImp) return NO;
+    const char *label = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    if (wxeg4_on_compiler_connection_queue(label)) return NO;
+    uint64_t n = __atomic_add_fetch(&gWxeg4CompileOverlap, 1, __ATOMIC_RELAXED);
+    if (n == 1) NSLog(@"[wxeg4] compile submits leave the compiler connection queue");
+    return YES;
+}
+
+static id wxeg4_newLibraryWithSource(
+    id self, SEL _cmd, NSString *src, MTLCompileOptions *opts, NSError **err) {
+    if (!orig_newLibraryWithSource) return nil;
+    NSError *localErr = nil;
+    id res = nil;
+    if (wxeg4OverlapCompile(orig_newLibraryWithSourceAsync)) {
+        __block Wxeg4CompileSlot slot;
+        wxeg4SlotInit(&slot);
+        void (^handler)(id<MTLLibrary>, NSError *) = [^(id<MTLLibrary> lib, NSError *compileErr) {
+            wxeg4SlotFinish(&slot, lib, nil, compileErr);
+        } copy];
+        orig_newLibraryWithSourceAsync(self, @selector(newLibraryWithSource:options:completionHandler:), src, opts, handler);
+        wxeg4SlotWait(&slot);
+        [handler release];
+        wxeg4SlotPublish(&slot, &localErr, NULL);
+        res = slot.object;
+    } else {
+        res = orig_newLibraryWithSource(self, _cmd, src, opts, &localErr);
+    }
+    if (err) *err = localErr;
+    if (!res || localErr) {
+        wxeg4LogError("newLibraryWithSource", localErr, opts ? (unsigned long long)opts.languageVersion : 0);
+    }
+    return res;
+}
+
+static void wxeg4_newLibraryWithSourceAsync(
+    id self, SEL _cmd, NSString *src, MTLCompileOptions *opts, id handler) {
+    if (!orig_newLibraryWithSourceAsync) return;
+    if (!handler) {
+        orig_newLibraryWithSourceAsync(self, _cmd, src, opts, handler);
+        return;
+    }
+    unsigned long long lang = opts ? (unsigned long long)opts.languageVersion : 0;
+    void (^origBlock)(id<MTLLibrary>, NSError *) = [handler copy];
+    void (^wrapped)(id<MTLLibrary>, NSError *) = ^(id<MTLLibrary> lib, NSError *err) {
+        if (!lib || err) {
+            wxeg4LogError("newLibraryWithSourceAsync", err, lang);
+        }
+        origBlock(lib, err);
+        [origBlock release];
+    };
+    orig_newLibraryWithSourceAsync(self, _cmd, src, opts, wrapped);
+}
+
 static id wxeg4_newComputePSO(
     id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
     MTLAutoreleasedComputePipelineReflection *refl, NSError **err) {
@@ -250,11 +387,30 @@ static id wxeg4_newComputePSO(
     BOOL copied = NO;
     MTLComputePipelineDescriptor *useDesc = sanitizeComputeDesc(self, desc, &copied);
     MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
+    NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
-    id res = orig_newComputePSO(self, _cmd, useDesc, useOpts, refl, err);
+    id res = nil;
+    if (wxeg4OverlapCompile(orig_newComputePSOAsync)) {
+        __block Wxeg4CompileSlot slot;
+        wxeg4SlotInit(&slot);
+        void (^handler)(id<MTLComputePipelineState>, id, NSError *) = [^(id<MTLComputePipelineState> pso, id compileRefl, NSError *compileErr) {
+            wxeg4SlotFinish(&slot, pso, compileRefl, compileErr);
+        } copy];
+        orig_newComputePSOAsync(self, @selector(newComputePipelineStateWithDescriptor:options:completionHandler:), useDesc, useOpts, handler);
+        wxeg4SlotWait(&slot);
+        [handler release];
+        wxeg4SlotPublish(&slot, &localErr, (id *)refl);
+        res = slot.object;
+    } else {
+        res = orig_newComputePSO(self, _cmd, useDesc, useOpts, refl, &localErr);
+    }
     wxeg4PsoGateSignal();
     wxeg4PsoRecord(startNs, "compute");
+    if (err) *err = localErr;
+    if (!res || localErr) {
+        wxeg4LogError("newComputePSO", localErr, (unsigned long long)opts);
+    }
     if (copied) [useDesc release];
     return res;
 }
@@ -295,11 +451,30 @@ static id wxeg4_newRenderPSOSimple(
     if (!orig_newRenderPSOSimple) return nil;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+    NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
-    id res = orig_newRenderPSOSimple(self, _cmd, useDesc, err);
+    id res = nil;
+    if (wxeg4OverlapCompile(orig_newRenderPSOSimpleAsync)) {
+        __block Wxeg4CompileSlot slot;
+        wxeg4SlotInit(&slot);
+        void (^handler)(id<MTLRenderPipelineState>, NSError *) = [^(id<MTLRenderPipelineState> pso, NSError *compileErr) {
+            wxeg4SlotFinish(&slot, pso, nil, compileErr);
+        } copy];
+        orig_newRenderPSOSimpleAsync(self, @selector(newRenderPipelineStateWithDescriptor:completionHandler:), useDesc, handler);
+        wxeg4SlotWait(&slot);
+        [handler release];
+        wxeg4SlotPublish(&slot, &localErr, NULL);
+        res = slot.object;
+    } else {
+        res = orig_newRenderPSOSimple(self, _cmd, useDesc, &localErr);
+    }
     wxeg4PsoGateSignal();
     wxeg4PsoRecord(startNs, "render");
+    if (err) *err = localErr;
+    if (!res || localErr) {
+        wxeg4LogError("newRenderPSOSimple", localErr, 0);
+    }
     if (copied) [useDesc release];
     return res;
 }
@@ -311,11 +486,30 @@ static id wxeg4_newRenderPSO(
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
     MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
+    NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
-    id res = orig_newRenderPSO(self, _cmd, useDesc, useOpts, refl, err);
+    id res = nil;
+    if (wxeg4OverlapCompile(orig_newRenderPSOAsync)) {
+        __block Wxeg4CompileSlot slot;
+        wxeg4SlotInit(&slot);
+        void (^handler)(id<MTLRenderPipelineState>, id, NSError *) = [^(id<MTLRenderPipelineState> pso, id compileRefl, NSError *compileErr) {
+            wxeg4SlotFinish(&slot, pso, compileRefl, compileErr);
+        } copy];
+        orig_newRenderPSOAsync(self, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:), useDesc, useOpts, handler);
+        wxeg4SlotWait(&slot);
+        [handler release];
+        wxeg4SlotPublish(&slot, &localErr, (id *)refl);
+        res = slot.object;
+    } else {
+        res = orig_newRenderPSO(self, _cmd, useDesc, useOpts, refl, &localErr);
+    }
     wxeg4PsoGateSignal();
     wxeg4PsoRecord(startNs, "render");
+    if (err) *err = localErr;
+    if (!res || localErr) {
+        wxeg4LogError("newRenderPSO", localErr, (unsigned long long)opts);
+    }
     if (copied) [useDesc release];
     return res;
 }
@@ -325,7 +519,17 @@ static void wxeg4_newRenderPSOSimpleAsync(
     if (!orig_newRenderPSOSimpleAsync) return;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
-    orig_newRenderPSOSimpleAsync(self, _cmd, useDesc, handler);
+    if (handler) {
+        void (^origBlock)(id<MTLRenderPipelineState>, NSError *) = [handler copy];
+        void (^wrapped)(id<MTLRenderPipelineState>, NSError *) = ^(id<MTLRenderPipelineState> pso, NSError *err) {
+            if (!pso || err) wxeg4LogError("newRenderPSOSimpleAsync", err, 0);
+            origBlock(pso, err);
+            [origBlock release];
+        };
+        orig_newRenderPSOSimpleAsync(self, _cmd, useDesc, wrapped);
+    } else {
+        orig_newRenderPSOSimpleAsync(self, _cmd, useDesc, handler);
+    }
     if (copied) [useDesc release];
 }
 
@@ -335,8 +539,46 @@ static void wxeg4_newRenderPSOAsync(
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
     MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
-    orig_newRenderPSOAsync(self, _cmd, useDesc, useOpts, handler);
+    if (handler) {
+        unsigned long long rawOpts = (unsigned long long)opts;
+        void (^origBlock)(id<MTLRenderPipelineState>, id, NSError *) = [handler copy];
+        void (^wrapped)(id<MTLRenderPipelineState>, id, NSError *) = ^(id<MTLRenderPipelineState> pso, id refl, NSError *err) {
+            if (!pso || err) wxeg4LogError("newRenderPSOAsync", err, rawOpts);
+            origBlock(pso, refl, err);
+            [origBlock release];
+        };
+        orig_newRenderPSOAsync(self, _cmd, useDesc, useOpts, wrapped);
+    } else {
+        orig_newRenderPSOAsync(self, _cmd, useDesc, useOpts, handler);
+    }
     if (copied) [useDesc release];
+}
+
+static void wxeg4_cmdBufDidComplete(
+    id self, SEL _cmd, unsigned long long startTime, unsigned long long endTime, NSError *err) {
+    if (err) {
+        wxeg4LogError("cmdBufDidComplete", err, (unsigned long long)[err code]);
+    }
+    if (orig_cmdBufDidComplete) orig_cmdBufDidComplete(self, _cmd, startTime, endTime, err);
+}
+
+static id wxeg4_newTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
+    id res = orig_newTexWithDesc ? orig_newTexWithDesc(self, _cmd, desc) : nil;
+    if (!res) wxeg4LogTexture("newTextureWithDescriptor", desc, NULL, 0, res, YES);
+    return res;
+}
+
+static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor *desc, IOSurfaceRef surf, NSUInteger plane) {
+    id res = orig_newTexWithDescIOSurface ? orig_newTexWithDescIOSurface(self, _cmd, desc, surf, plane) : nil;
+    if (!res) {
+        wxeg4LogTexture("newTexIOSurface-NIL", desc, surf, plane, res, YES);
+    } else {
+        const char *pn = getprogname();
+        if (pn && (strcmp(pn, "com.apple.WebKit.GPU") == 0 || strcmp(pn, "test_ca_colormatrix") == 0 || strcmp(pn, "wk_layer_inspect") == 0)) {
+            wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
+        }
+    }
+    return res;
 }
 
 static NSString *wxeg4_deviceName(id self, SEL _cmd) {
@@ -503,7 +745,10 @@ static IMP swizzleIfMatching(Class cls, SEL sel, const char *expectedEncoding, I
 __attribute__((constructor))
 static void wxeg4_install_mtl_compat(void) {
     mach_timebase_info(&gWxeg4Timebase);
-    gWxeg4PsoGate = dispatch_semaphore_create(1);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 2) ncpu = 2;
+    if (ncpu > 8) ncpu = 8;
+    gWxeg4PsoGate = dispatch_semaphore_create(ncpu);
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
     gSelSetVertexBytes        = @selector(setVertexBytes:length:atIndex:);
@@ -525,6 +770,12 @@ static void wxeg4_install_mtl_compat(void) {
         }
         orig_deviceName = (NSString *(*)(id, SEL))
             swizzleIfMatching(devCls, @selector(name), "@16@0:8", (IMP)wxeg4_deviceName);
+        orig_newLibraryWithSource = (id (*)(id, SEL, NSString *, MTLCompileOptions *, NSError **))
+            swizzleIfMatching(devCls, @selector(newLibraryWithSource:options:error:),
+                              "@40@0:8@16@24^@32", (IMP)wxeg4_newLibraryWithSource);
+        orig_newLibraryWithSourceAsync = (void (*)(id, SEL, NSString *, MTLCompileOptions *, id))
+            swizzleIfMatching(devCls, @selector(newLibraryWithSource:options:completionHandler:),
+                              "v40@0:8@16@24@?32", (IMP)wxeg4_newLibraryWithSourceAsync);
         orig_newComputePSO = (id (*)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **))
             swizzleIfMatching(devCls, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:),
                               "@48@0:8@16Q24^@32^@40", (IMP)wxeg4_newComputePSO);
@@ -543,6 +794,23 @@ static void wxeg4_install_mtl_compat(void) {
         orig_newRenderPSOAsync = (void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id))
             swizzleIfMatching(devCls, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:),
                               "v40@0:8@16Q24@?32", (IMP)wxeg4_newRenderPSOAsync);
+    }
+
+    Class cbCls = objc_getClass("_MTLCommandBuffer");
+    if (cbCls) {
+        orig_cmdBufDidComplete = (void (*)(id, SEL, unsigned long long, unsigned long long, NSError *))
+            swizzleIfMatching(cbCls, sel_registerName("didCompleteWithStartTime:endTime:error:"),
+                              "v40@0:8Q16Q24@32", (IMP)wxeg4_cmdBufDidComplete);
+    }
+
+    Class igDevCls = objc_getClass("MTLIGAccelDevice");
+    if (igDevCls) {
+        orig_newTexWithDesc = (id (*)(id, SEL, MTLTextureDescriptor *))
+            swizzleIfMatching(igDevCls, @selector(newTextureWithDescriptor:),
+                              "@24@0:8@16", (IMP)wxeg4_newTexWithDesc);
+        orig_newTexWithDescIOSurface = (id (*)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger))
+            swizzleIfMatching(igDevCls, @selector(newTextureWithDescriptor:iosurface:plane:),
+                              "@40@0:8@16^{__IOSurface=}24Q32", (IMP)wxeg4_newTexWithDescIOSurface);
     }
 
     // Default MoltenVK Argument Buffers OFF on legacy TGL 16.0.32 (avoids
