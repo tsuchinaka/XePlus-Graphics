@@ -101,18 +101,25 @@ Browser/VideoToolbox
 - **L3 AppleGVA:** `AVFCODEC2_CreateMediaAcceleratorInterface` succeeds
   standalone. With L1 bypassed manually, the VP9 flow constructor
   (codec 16, 0x5038-byte physical accelerator) runs and logs burst sizes,
-  then fails in createContext (SetProperty 17 → `0x5df1aa` → `0x5ded80`
-  resource-template/format lookups, error 11/12/13) — before any driver
-  call. The caps query (flow vtable +0x20, HEVC twin identical) requires
-  both `IOGVAVP9Decode` and `IOGVAVP9DecodeCapabilities` on the
-  IGPU/display service and copies `VTSupportedProfileArray` out, but it
-  is not consulted (or tolerated) on the session-create path: live logs
-  show no caps-miss line and the constructor runs regardless. Staged
-  caps publication therefore should not be expected to unblock sessions.
+  then fails in createContext — traced to renderer selection: without a
+  metalId, `0x5a001c`'s registry-ID filter (`0x59fbac`, renderer+0x458)
+  matches nothing, the GPUInfo vector stays empty, and the driver is
+  never even dlopened (load-probe impostor: no LOADED line for VP9,
+  LOADED+CREATE for H264 same process). **Setting CFPreferences
+  `com.apple.AppleGVA` `gvaMetalId` = IntelAccelerator registry ID
+  (0x100000450)** — read by GVAX StartSession into flow config — makes
+  session creation succeed (0 ok=1, repeatedly measured). Decode then
+  fails `-12902`: GVAX SetProperty type mismatch (CFString-mode
+  property global 0x3328 / CFNumber property 0x3330, the latter
+  forwarded as "prty"). The caps query (flow vtable +0x20, HEVC twin
+  identical) requires both `IOGVAVP9Decode` and
+  `IOGVAVP9DecodeCapabilities` and copies `VTSupportedProfileArray`
+  out, but is not consulted on the session-create path; staged caps
+  publication should not be expected to unblock sessions.
 - **L4 AVD_Create (VA driver):** reached only for H264 (lazy, first decode).
-  Controlled capture (07:12, impostor + H264 control in same service
-  process): VP9 produces zero `AVD_Create` calls. Companion context here
-  is necessary but unreachable until L3 createContext succeeds.
+  VP9 still never reaches it: decode dies in GVAX property handling
+  before submission. Companion context here remains necessary but
+  unreachable until L3 decode passes.
 - **L5 HuC:** required for VP9 buffer resets (iHD); XeGuC bring-up staged
   behind `-wex-g15-huc`, unvalidated.
 
