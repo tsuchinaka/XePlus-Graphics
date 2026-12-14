@@ -42,10 +42,14 @@
 // (gate byte 0x44f40 stays 0 on Intel - its setter is dead code, sentinel
 // initializes to 0, verified by runtime readback). Neither
 // VTIsHardwareDecodeSupported nor browsers set it, so VP9 session
-// creation normally never reaches this driver. The impostor only
-// becomes relevant once matching passes: AppleGVA then checks
-// IOGVAVP9DecodeCapabilities (published by XePlus under -wex-vp9)
-// before calling AVD_CreateAVDAccelerator here.
+// creation normally never reaches this driver. Even with matching
+// bypassed manually, AppleGVA's VP9 createContext fails earlier
+// (resource-template/format lookups in 0x5ded80, before the driver
+// slot): controlled capture 2026-12-14 07:12 with H264 control in the
+// same service process logged zero AVD_Create calls for VP9. The
+// IOGVAVP9DecodeCapabilities query (flow vtable +0x20) is a separate
+// slot not consulted on the session-create path. This impostor only
+// becomes relevant once L3 createContext succeeds.
 //
 // Live evidence (2026-12-14 capture through an always-hook test build,
 // rolled back after): during a full H264 AVAssetReader decode the ONLY

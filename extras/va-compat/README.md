@@ -99,17 +99,30 @@ Browser/VideoToolbox
 - **L2 GVAX factory:** `GVACODEC_VTDecoder_CreateInstance` succeeds
   standalone (in-process probe, rc=0) — not the refusal point.
 - **L3 AppleGVA:** `AVFCODEC2_CreateMediaAcceleratorInterface` succeeds
-  standalone; no VP9 stream-decoder class exists on the Intel path.
-- **L4 AVD_Create (VA driver):** reached only for H264 (lazy, first decode);
-  VP9 never arrives. Would need the companion context here.
+  standalone. With L1 bypassed manually, the VP9 flow constructor
+  (codec 16, 0x5038-byte physical accelerator) runs and logs burst sizes,
+  then fails in createContext (SetProperty 17 → `0x5df1aa` → `0x5ded80`
+  resource-template/format lookups, error 11/12/13) — before any driver
+  call. The caps query (flow vtable +0x20, HEVC twin identical) requires
+  both `IOGVAVP9Decode` and `IOGVAVP9DecodeCapabilities` on the
+  IGPU/display service and copies `VTSupportedProfileArray` out, but it
+  is not consulted (or tolerated) on the session-create path: live logs
+  show no caps-miss line and the constructor runs regardless. Staged
+  caps publication therefore should not be expected to unblock sessions.
+- **L4 AVD_Create (VA driver):** reached only for H264 (lazy, first decode).
+  Controlled capture (07:12, impostor + H264 control in same service
+  process): VP9 produces zero `AVD_Create` calls. Companion context here
+  is necessary but unreachable until L3 createContext succeeds.
 - **L5 HuC:** required for VP9 buffer resets (iHD); XeGuC bring-up staged
   behind `-wex-g15-huc`, unvalidated.
 
 `gvax_factory_stub.cpp` is the L2 interception skeleton (factory
 passthrough + logging). The GVAX bundle lives on the sealed system
 volume, so installing it likely needs a Cryptex-safe route — unlike the
-`/Library/GPUBundles` VA driver. If L1 caps publication flips VT matching
-to pass, L4/L5 become the active work fronts and this stub stays unused.
+`/Library/GPUBundles` VA driver. Active fronts in order: L3
+createContext template/format lookups (why the VP9 container lacks the
+0x1000 template / 'rawb' key / fmt pair), then L4 companion context,
+then L5 HuC.
 
 ## Status
 
