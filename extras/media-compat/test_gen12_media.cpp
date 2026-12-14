@@ -56,6 +56,20 @@ static void testVP9() {
 	p.dblkRowStoreAddr = 0x30000000ULL;
 	p.hvdLineRowStoreAddr = 0x30010000ULL;
 	p.hvdTileRowStoreAddr = 0x30020000ULL;
+	p.probBufferAddr = 0x30030000ULL;
+	p.segmentIdAddr = 0x30040000ULL;
+	p.metadataLineRowStoreAddr = 0x30050000ULL;
+	p.deblockTileLineAddr = 0x30060000ULL;
+	p.filterLevel = 0x15;
+	p.sharpnessLevel = 5;
+	p.segmentationEnabled = true;
+	p.segmentationUpdateMap = true;
+	p.segmentationTemporalUpdate = true;
+	p.lossless = true;
+	p.log2TileColumns = 1;
+	p.log2TileRows = 1;
+	p.headerLengthBytes = 17;
+	p.firstPartitionSize = 0x12345;
 
 	assert(buildDecodeBatch(p, buf, 256, n));
 	std::vector<uint32_t> ops;
@@ -71,6 +85,35 @@ static void testVP9() {
 
 	// 10-bit P010 format (13 << 27) in HCP_SURFACE_STATE DW2 (offset 7 + 2 = 9)
 	assert(((buf[9] >> 27) & 0x1FU) == 13U);
+	assert(buf[7] == 0x73810003U); // SURFACE_STATE is 5 DWs (DwordLength=3)
+
+	// iHD-audited layouts (2026-12-14): PIPE_BUF_ADDR_STATE slots and
+	// VP9_PIC_STATE packing. Locate command bases by opcode scan.
+	auto findOp = [&](uint32_t op) {
+		for (size_t i = 0; i < n; ++i) if (buf[i] == op) return i;
+		return n;
+	};
+	const size_t pb = findOp(kHcpPipeBufAddrState);
+	assert(pb != n);
+	assert(buf[pb + 1] == 0x10000000U);              // DecodedPicture DW1
+	assert(buf[pb + 4] == 0x30000000U);              // DeblockingFilterLineBuffer DW4
+	assert(buf[pb + 7] == 0x30060000U);              // DeblockingFilterTileLineBuffer DW7
+	assert(buf[pb + 13] == 0x30050000U);             // MetadataLineBuffer DW13
+	assert(buf[pb + 83] == 0x30030000U);             // Vp9ProbabilityBuffer DW83
+	assert(buf[pb + 86] == 0x30040000U);             // Vp9SegmentIdBuffer DW86
+	assert(buf[pb + 89] == 0x30010000U);             // Vp9HvdLineRowstore DW89
+	assert(buf[pb + 92] == 0x30020000U);             // Vp9HvdTileRowstore DW92
+
+	const size_t pic = findOp(kHcpVp9PicState);
+	assert(pic != n);
+	assert(buf[pic + 1] == 0x086F0EFFU);             // (2160-1)<<16 | (3840-1), 14-bit fields
+	// DW2: AdaptProb(1) | FilterLevel 0x15<<17 | Sharpness 5<<23 |
+	// SegEnabled/UpdateMap/Temporal/Lossless/Streamout bits 26-30.
+	assert(buf[pic + 2] == 0x7EAA0002U);
+	// DW3: ProfileLevel 2<<28 | BitdepthMinus8 2<<24 | Log2TileRow 1<<8 | Log2TileCol 1
+	assert(buf[pic + 3] == 0x22000101U);
+	assert(buf[pic + 4] == 0x40004000U);             // unscaled last-ref factors (1.0)
+	assert(buf[pic + 10] == 0x23450011U);            // FirstPartitionSize lo16 | HeaderLength
 
 	// Mismatched profile/bitDepth rejected
 	p.bitDepth = 8;

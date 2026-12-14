@@ -14,4 +14,4 @@ c++ -std=c++17 -Wall -Wextra -Werror -O2 test_gen12_media.cpp -o /tmp/test_gen12
 
 ## Status
 
-These headers are **standalone command-buffer builders and CPU-verified contracts** (no signed binaries, no private keys, no live macOS `IOAccelerator` submission yet). Live `VCS0` submission and `MediaExtension` / VA bundle wiring require macOS Xcode CLT and real Tiger Lake hardware validation.
+These headers are **standalone command-buffer builders and CPU-verified contracts** (no signed binaries, no private keys, no live macOS `IOAccelerator` submission yet). Live `VCS0` submission and `MediaExtension` / VA bundle wiring require macOS Xcode CLT and real Tiger Lake hardware validation. The VP9 builder's DW layouts were audited against Intel media-driver's Gen12 HCP definitions and packing (`AddHcpVp9PicStateCmd` et al.) on 2026-12-14; iHD also shows VP9 decode needs HuC copy packets for segment-id/probability resets, which a submitting companion must provide.
