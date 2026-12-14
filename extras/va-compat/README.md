@@ -47,13 +47,20 @@ Browser/VideoToolbox
 
 ## Unknowns blocking real interception
 
-1. AVD config/context object layouts (vtable slots for create-config,
-   begin-frame, execute, destroy) — needs disassembly of the VA driver
-   and/or behavioural probing via a live accelerator object. Entry mapped:
-   `AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)`
-   copies 5 Qwords from opts into a 0x38-byte config (field semantics
-   unmapped — the impostor's `/tmp/xeguc_avd.log` probe exists to map them
-   empirically from H264-vs-VP9 attempts).
+1. AVD config/context object layouts (method slots for create-config,
+   begin-frame, execute, destroy) — the accelerator object carries a
+   16-entry method table at +0x08..+0x80, statically classified in
+   `XePlus-Lab/research/avd-method-slots.txt` (CreateDriver +0x08,
+   Destroy +0x10, CreateContext-class +0x18 via IOConnectCallStructMethod,
+   ScheduleAVDCommands +0x58, Set/GetDriverParameter +0x78/+0x80, rest
+   internal helpers). Remaining unknowns: per-method argument layouts
+   (map via the impostor's `/tmp/xeguc_avd.log` probe on a test install,
+   contrasting H264 creates) and the opts→config field semantics
+   (`AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)`
+   copies opts[0..0x28) into a 0x38-byte config; caller-side opts are
+   flag/ptr/flag/zeros, codec travels via ctx). Interception design:
+   wrap slots +0x18/+0x20/+0x58 post-create, route VP9 contexts to the
+   companion, pass everything else through.
 2. Whether the stock VA driver contains a usable VP9 VLD pipeline behind
    profile gating (opcode-immediate scan inconclusive; needs disassembly).
    The create function's 15/13/4/5-entry template tables (VA 0x754D00+)

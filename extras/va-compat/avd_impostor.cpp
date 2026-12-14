@@ -17,6 +17,25 @@
 // no per-codec factory table and no VP9 slot to hijack; interception must
 // happen at the opts/config level in AVD_CreateAVDAccelerator itself.
 //
+// Method table at accel+0x08..+0x80 (16 slots, classified statically by
+// callees/strings — XePlus-Lab/research/avd-method-slots.txt):
+//   +0x08 Gen75IntelGVARendererCreateDriver (IOAccelDevice/Shared create)
+//   +0x10 renderer destroy (IOAccel releases, operator delete)
+//   +0x18 CreateContext-class (IOConnectCallStructMethod + calloc)
+//   +0x20 context teardown-class (IOConnectCallStructMethod only)
+//   +0x28..+0x48 internal helpers (no external calls; unclassified)
+//   +0x50 internal helper (unclassified)
+//   +0x58 Gen75IntelGVAScheduleAVDCommands (submission entry)
+//   +0x60 internal helper (unclassified)
+//   +0x68 xscript get/setparam plumbing
+//   +0x70 internal helper (unclassified)
+//   +0x78 Gen75IntelGVASetDriverParameter
+//   +0x80 Gen75IntelGVAGetDriverParameter
+// Interception design: after orig create succeeds, wrap slots +0x18,
+// +0x20 and +0x58 in the returned object (save originals, install
+// trampolines that inspect codec/context args and route VP9 to the
+// companion implementation, everything else to the originals).
+//
 // Known entry points (verified by dlsym/disassembly, 2026-12-14):
 //   int AVD_CreateAVDAccelerator(void **out, const void *opts, void *ctx)
 //     - *out is NULLed first; allocates a 0x90-byte accelerator object whose
