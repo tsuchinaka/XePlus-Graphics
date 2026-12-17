@@ -154,6 +154,55 @@ int main(void) {
             printf("Parallel library compiles 4/4: PASS\n");
         }
 
+        // 6. IOSurface-backed MTLTexture cache: a recycled IOSurface reuses a
+        // usable texture wrapper; descriptor changes do not alias.
+        {
+            NSDictionary *props = @{
+                (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64,
+                (id)kIOSurfaceBytesPerElement: @4,
+                (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241)
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!surf) { fprintf(stderr, "FAIL: IOSurfaceCreate\n"); return 10; }
+            MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+            sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            sd.storageMode = MTLStorageModeShared;
+            for (int pass = 0; pass < 2; pass++) {
+                MTLTextureDescriptor *use = pass == 0 ? sd : [sd copy];
+                id<MTLTexture> st = [dev newTextureWithDescriptor:use iosurface:surf plane:0];
+                if (!st) { fprintf(stderr, "FAIL: IOSurface texture nil\n"); return 10; }
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = st;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = pass == 0 ? MTLClearColorMake(1, 0, 0, 1) : MTLClearColorMake(0, 1, 0, 1);
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+                    fprintf(stderr, "FAIL: IOSurface render CB err=%s\n", cb.error.localizedDescription.UTF8String);
+                    return 10;
+                }
+                IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+                const uint8_t *px = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+                uint8_t b = px[0], g = px[1], r = px[2];
+                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+                if (pass == 0 ? !(r > 200 && g < 40 && b < 40) : !(g > 200 && r < 40 && b < 40)) {
+                    fprintf(stderr, "FAIL: IOSurface pass %d pixel b=%u g=%u r=%u\n", pass, b, g, r);
+                    return 10;
+                }
+            }
+            MTLTextureDescriptor *sd2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            sd2.usage = sd.usage; sd2.storageMode = sd.storageMode;
+            id<MTLTexture> a = [dev newTextureWithDescriptor:sd iosurface:surf plane:0];
+            id<MTLTexture> b = [dev newTextureWithDescriptor:sd2 iosurface:surf plane:0];
+            if (!a || !b || a == b) { fprintf(stderr, "FAIL: IOSurface descriptor alias\n"); return 10; }
+            CFRelease(surf);
+            printf("IOSurface texture cache + descriptor keying: PASS\n");
+        }
+
         printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
     }
     return 0;

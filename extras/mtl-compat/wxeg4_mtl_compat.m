@@ -19,6 +19,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <pthread.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -729,13 +730,129 @@ static inline BOOL wxeg4ShouldLogIOSurf(void) {
     return v != 0;
 }
 
+// --- Bounded IOSurface-backed MTLTexture cache ---
+// WindowServer compositing (CA surface flattens) and Chromium's Viz/video
+// pipeline create and destroy IOSurface-backed textures for the same small
+// pool of IOSurfaces every frame. Each miss costs IOSurface property queries
+// and IOAccelResourceCreate kernel round trips; each release costs an
+// ioAccelResourceFinalize round trip. Cache the immutable IOSurface texture
+// wrapper per (device, IOSurface, plane, descriptor) so recycled surfaces
+// reuse one texture. Set WXEG4_TEX_CACHE=0 to disable.
+enum { kWxeg4TexCacheCap = 16 };
+typedef struct {
+    uintptr_t device;
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint64_t width, height, depth, mipmapLevelCount, sampleCount, arrayLength;
+    uint32_t pixelFormat, textureType, usage, storageMode, cpuCacheMode, hazardTrackingMode;
+    uint64_t resourceOptions;
+    uint32_t allowGPUOptimizedContents;
+    uint32_t compressionType;
+    uint32_t swizzle;
+    uint32_t sparsePageSize;
+} Wxeg4TexKey;
+typedef struct {
+    Wxeg4TexKey key;
+    id texture;
+    IOSurfaceRef surface;
+    uint64_t lastUse;
+} Wxeg4TexCacheEntry;
+static Wxeg4TexCacheEntry gWxeg4TexCache[kWxeg4TexCacheCap];
+static unsigned gWxeg4TexCacheCount;
+static uint64_t gWxeg4TexCacheClock;
+static pthread_mutex_t gWxeg4TexCacheLock = PTHREAD_MUTEX_INITIALIZER;
+static int gWxeg4TexCacheEnabled = -1;
+
+static inline BOOL wxeg4TexCacheEnabled(void) {
+    int v = __atomic_load_n(&gWxeg4TexCacheEnabled, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("WXEG4_TEX_CACHE");
+        v = !(e && e[0] == '0' && e[1] == 0);
+        __atomic_store_n(&gWxeg4TexCacheEnabled, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+static BOOL wxeg4MakeTexKey(id device, MTLTextureDescriptor *desc, IOSurfaceRef surf,
+                            NSUInteger plane, Wxeg4TexKey *k) {
+    if (!device || !desc || !surf) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+    if (!sid || plane > UINT32_MAX) return NO;
+    memset(k, 0, sizeof(*k));
+    k->device = (uintptr_t)device;
+    k->surfaceID = sid;
+    k->plane = (uint32_t)plane;
+    k->width = desc.width; k->height = desc.height; k->depth = desc.depth;
+    k->mipmapLevelCount = desc.mipmapLevelCount;
+    k->sampleCount = desc.sampleCount;
+    k->arrayLength = desc.arrayLength;
+    k->pixelFormat = (uint32_t)desc.pixelFormat;
+    k->textureType = (uint32_t)desc.textureType;
+    k->usage = (uint32_t)desc.usage;
+    k->storageMode = (uint32_t)desc.storageMode;
+    k->cpuCacheMode = (uint32_t)desc.cpuCacheMode;
+    k->hazardTrackingMode = (uint32_t)desc.hazardTrackingMode;
+    k->resourceOptions = (uint64_t)desc.resourceOptions;
+    k->allowGPUOptimizedContents = desc.allowGPUOptimizedContents ? 1U : 0U;
+    if ([desc respondsToSelector:@selector(compressionType)])
+        k->compressionType = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, @selector(compressionType));
+    if ([desc respondsToSelector:@selector(swizzle)]) {
+        MTLTextureSwizzleChannels s = ((MTLTextureSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, @selector(swizzle));
+        memcpy(&k->swizzle, &s, sizeof(s));
+    }
+    if ([desc respondsToSelector:@selector(placementSparsePageSize)])
+        k->sparsePageSize = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, @selector(placementSparsePageSize));
+    return YES;
+}
+
 static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor *desc, IOSurfaceRef surf, NSUInteger plane) {
-    id res = orig_newTexWithDescIOSurface ? orig_newTexWithDescIOSurface(self, _cmd, desc, surf, plane) : nil;
+    if (!orig_newTexWithDescIOSurface) return nil;
+    Wxeg4TexKey key;
+    const BOOL cacheable = wxeg4TexCacheEnabled() && wxeg4MakeTexKey(self, desc, surf, plane, &key);
+    if (cacheable) {
+        pthread_mutex_lock(&gWxeg4TexCacheLock);
+        for (unsigned i = 0; i < gWxeg4TexCacheCount; i++) {
+            if (memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) {
+                Wxeg4TexCacheEntry *e = &gWxeg4TexCache[i];
+                e->lastUse = ++gWxeg4TexCacheClock;
+                id hit = [e->texture retain];
+                pthread_mutex_unlock(&gWxeg4TexCacheLock);
+                if (wxeg4ShouldLogIOSurf()) wxeg4LogTexture("newTexIOSurface", desc, surf, plane, hit, NO);
+                return hit;
+            }
+        }
+        pthread_mutex_unlock(&gWxeg4TexCacheLock);
+    }
+    id res = orig_newTexWithDescIOSurface(self, _cmd, desc, surf, plane);
     if (!res) {
         wxeg4LogTexture("newTexIOSurface-NIL", desc, surf, plane, res, YES);
-    } else if (wxeg4ShouldLogIOSurf()) {
-        wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
+        return nil;
     }
+    if (cacheable) {
+        pthread_mutex_lock(&gWxeg4TexCacheLock);
+        unsigned idx = UINT32_MAX;
+        for (unsigned i = 0; i < gWxeg4TexCacheCount; i++) {
+            if (memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) { idx = i; break; }
+        }
+        if (idx == UINT32_MAX) {
+            if (gWxeg4TexCacheCount < kWxeg4TexCacheCap) {
+                idx = gWxeg4TexCacheCount++;
+            } else {
+                idx = 0;
+                for (unsigned i = 1; i < gWxeg4TexCacheCount; i++)
+                    if (gWxeg4TexCache[i].lastUse < gWxeg4TexCache[idx].lastUse) idx = i;
+            }
+            if (gWxeg4TexCache[idx].texture) { [gWxeg4TexCache[idx].texture release]; gWxeg4TexCache[idx].texture = nil; }
+            if (gWxeg4TexCache[idx].surface) { CFRelease(gWxeg4TexCache[idx].surface); gWxeg4TexCache[idx].surface = NULL; }
+            gWxeg4TexCache[idx].key = key;
+            gWxeg4TexCache[idx].texture = [res retain];
+            gWxeg4TexCache[idx].surface = surf;
+            CFRetain(surf);
+            gWxeg4TexCache[idx].lastUse = ++gWxeg4TexCacheClock;
+        }
+        pthread_mutex_unlock(&gWxeg4TexCacheLock);
+    }
+    if (wxeg4ShouldLogIOSurf()) wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
     return res;
 }
 
