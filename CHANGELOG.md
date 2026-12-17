@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.0.3
+
+Use with XePlus 0.0.4. The signed GPU payloads in `payloads/` are byte-identical to 0.0.2; this release updates the optional Metal shim sources, documentation and compile-time tooling.
+
+### Added
+
+- Add `extras/mtl-compat/bench_mtl_compile.m`, a repeatable Metal compile-time baseline for the legacy Tiger Lake stack: device creation, first library compile in a fresh process (MTLCompilerService start, adapter/IGC load and source compile), same-source library cache hit, warm unique library compiles, first compute PSO, in-process PSO cache hit, unique compute PSO batch across worker threads, and render PSOs. `--json` emits one machine-readable line; reusing `--tag` measures cross-process Metal disk-cache hits.
+- Document the retail macOS `MTLCompilerService` sandbox denials for `/Library/GPUBundles/XeCompilerAdapter.bundle` as expected sandbox-extension probe retries rather than compile failures.
+
+### Changed
+
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: install fast `_descriptorPrivate` wrappers for render pass, render pipeline and render pipeline color attachment descriptors. They call the original IMPs and only copy/fix up the descriptor when the return address is inside the `AppleIntelTGLGraphicsMTLDriver` `__TEXT` range, removing the upstream per-call `dladdr`/`strlen`/`strcmp` symbolication from the descriptor hot path.
+- Cache the IOSurface texture-logging process-name check once per process instead of calling `getprogname`/`strcmp` on every IOSurface texture creation.
+- `extras/mtl-compat/README.md`: add `-framework IOSurface` to the shim build command, document the fast wrappers, the compile-overlap behavior and `bench_mtl_compile`.
+
 ## 0.0.2
 
 Use with XePlus 0.0.4.

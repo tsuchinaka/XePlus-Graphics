@@ -10,6 +10,8 @@ MoltenVK 1.2.8+ enables `dynamicAttributeStride` whenever `mvkOSVersion() >= 14.
 
 - `wxeg4_mtl_compat.m` compiles with `-fno-objc-arc -O3` and links `-Wl,-reexport_library` against `@loader_path/impostor_orig.dylib` so the untouched upstream `impostor.dylib` from `WhateverXe-Graphics` continues handling `BinaryArchive` compatibility and descriptor placement.
 - At load time, it validates type encodings and overrides `_MTLDevice.supportsDynamicAttributeStride -> NO`, `_MTLDevice.name` (replacing `"Intel(R) TGL Unknown"` with the real IORegistry `model` or device-id GPU name for both Metal and MoltenVK/Vulkan), `_MTLDevice.newComputePipelineStateWithDescriptor:` (clearing `maxTotalThreadsPerThreadgroup` and `supportIndirectCommandBuffers` on a shallow copy so `XeCompilerAdapter` does not reject MoltenVK/Metal compute pipelines with `"Xe compiler unsupported compute state"`), `_MTLDevice.newRenderPipelineStateWithDescriptor:` (clearing `supportIndirectCommandBuffers` and stripping the macOS 13-15 SPI `MTLPipelineOption` bit `0x40000` passed by `AppleMetalOpenGLRenderer` so `XeCompilerAdapter` does not fail with `"Xe compiler unsupported serialized request"`), and the 8 `attributeStride:` methods on `MTLIGAccelRenderCommandEncoder` / `MTLIGAccelComputeCommandEncoder`, caching `Class` pointers atomically and tail-calling native `IMP`s directly (zero ARC retain/release or string comparisons on the hot path).
+- **Fast descriptor wrappers:** `impostor_orig.dylib` wraps `_descriptorPrivate` on `MTLRenderPassDescriptorInternal`, `MTLRenderPipelineDescriptorInternal` and `MTLRenderPipelineColorAttachmentDescriptorInternal`, calling `dladdr`/`strlen`/`strcmp` on every render pass, pipeline descriptor and color attachment access to decide whether the caller is inside `AppleIntelTGLGraphicsMTLDriver`. `wxeg4_mtl_compat.m` resolves the MTLDriver `__TEXT` range once and replaces those wrappers with `wxeg4FastRenderPass` / `wxeg4FastRender` / `wxeg4FastAttachment`, which call the native IMPs and only perform the descriptor copy/fixup when the return address is inside that range.
+- **Compile overlap:** synchronous library and pipeline compiles are submitted through Metal's async entry points so they leave `com.apple.MTLCompilerConnectionQueue`, and a semaphore sized to the online logical CPU count bounds concurrent PSO builds. The IOSurface texture-logging path caches its process-name decision once per process instead of calling `getprogname`/`strcmp` on every texture creation.
 - When using [`tsuchinaka/XePlus`](https://github.com/tsuchinaka/XePlus) (`commit dfb093a`+), `"impostor_orig.dylib"` and `"CS"` are allowlisted in `kern_xe_data_policy.hpp` so Safari `WebKit.GPU` WebGL loads the bundle cleanly.
 
 ## Build, Sign & Install
@@ -22,16 +24,18 @@ mkdir -p build
 # 1. Build impostor.dylib re-exporting @loader_path/impostor_orig.dylib
 cp /Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/impostor.dylib build/impostor_orig.dylib
 clang -arch x86_64 -mmacosx-version-min=11.0 -O3 -fno-objc-arc -dynamiclib \
-  -framework Foundation -framework Metal -framework IOKit -lobjc \
+  -framework Foundation -framework Metal -framework IOKit -framework IOSurface -lobjc \
   -install_name @loader_path/impostor.dylib \
   -Wl,-reexport_library,build/impostor_orig.dylib \
   -o build/impostor.dylib wxeg4_mtl_compat.m
 
-# 2. Build verification tools
+# 2. Build verification and benchmark tools
 clang -arch x86_64 -O2 -o build/test_lv_trust test_lv_trust.c
 codesign -f -s - -o runtime,library build/test_lv_trust
 clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -framework Metal -lobjc \
   -o build/test_mtl_compat test_mtl_compat.m
+clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -framework Metal \
+  -o build/bench_mtl_compile bench_mtl_compile.m
 clang -arch x86_64 -O2 -o build/vk_draw_test vk_draw_test.c
 
 # 3. Sign build/impostor.dylib with your AMFIAnchor CA using rcodesign (0.29.0)
@@ -47,6 +51,54 @@ To revert to the untouched upstream `impostor.dylib`:
 ```sh
 sudo ./uninstall-mtl-compat.sh
 ```
+
+## Metal Compile-Time Baseline (`bench_mtl_compile.m`)
+
+`bench_mtl_compile.m` is a CLI probe for the legacy Metal compiler stack. Run it on a quiet system: compiles are CPU-bound and share the two cores with every other running process.
+
+```sh
+./build/bench_mtl_compile --libs 3 --pso 4 --render 2 --threads 1
+./build/bench_mtl_compile --pso 8 --threads 2 --json
+./build/bench_mtl_compile --tag repeatable --libs 0 --pso 1 --render 0   # run twice
+```
+
+Phases:
+
+- `device_create`: `MTLCreateSystemDefaultDevice` (loads the Metal driver bundle and this shim).
+- `library_first (cold)`: first `newLibraryWithSource:` in a fresh process; includes `MTLCompilerService` launch, XeCompilerAdapter/IGC initialization and the source compile.
+- `library_repeat (hit)`: the same source compiled again (Metal library cache hit).
+- `library_unique`: fresh source strings after the compiler service is warm.
+- `compute_pso_first`: first `newComputePipelineStateWithDescriptor:` (pipeline backend compile).
+- `compute_pso_repeat (hit)`: same compute PSO descriptor again (Metal PSO cache hit).
+- `compute_batch`: unique compute PSOs from one pre-compiled library, distributed over `--threads N` workers; `compute_batch_wall` is the batch wall time.
+- `render_library`, `render_pso_first`, `render_pso`: render library compile and unique render PSO compiles.
+
+`--tag` seeds shader function names and constants. Every run uses a unique default tag so repeated runs compile fresh shaders; passing the same `--tag` twice intentionally exercises the per-process Metal disk cache (the second run's `library_first` and `compute_pso_first` drop to a few milliseconds or below). `--json` prints one compact JSON object for logging or A/B scripts.
+
+Illustrative single run (HP 240 G8, i3-1115G4 / UHD G4, macOS 26.7.3, noisy background — numbers vary with load):
+
+```text
+device_create                 620.889 ms
+library_first (cold)          112.379 ms
+library_repeat (hit)            0.094 ms
+library_unique[0]              13.816 ms
+compute_pso_first             421.797 ms
+compute_pso_repeat (hit)        0.197 ms
+compute_batch[0]              129.401 ms
+compute_batch_wall            406.818 ms
+render_pso_first              351.321 ms
+```
+
+## Expected Sandbox Log Lines
+
+Retail macOS only allows `/Library/GPUBundles` in the `com.apple.mtlcompilerservice` sandbox profile inside its `(with-filter (system-attribute apple-internal) ...)` block. Each fresh `MTLCompilerService` therefore logs a handful of violations such as:
+
+```text
+Sandbox: MTLCompilerService(1234) deny(1) file-read-data /Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/adapter.dylib
+Sandbox: MTLCompilerService(1234) deny(1) file-map-executable /Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/libigc-tgl.dylib
+```
+
+before the compiler bundle is mapped and the compile succeeds (Metal's host side supplies sandbox-extension tokens for the adapter files). These are probe retries for the non-Apple-internal bundle location, not compile failures, and need no workaround: the profile is on the sealed system volume and the compiler bundle stays in `/Library/GPUBundles`.
 
 ## MoltenVK Tuning Notes (Tested on Core i3-1115G4 / UHD G4 `8086:9A78`)
 

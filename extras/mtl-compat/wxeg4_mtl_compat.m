@@ -19,7 +19,155 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <stdint.h>
 #import "wxeg4_compile_queue.h"
+
+// --- Fast Tahoe descriptor wrappers ---
+// impostor_orig.dylib's _descriptorPrivate wrappers call dladdr()/strlen()/strcmp()
+// on every render pass, pipeline descriptor and color attachment access to decide
+// whether the caller is inside AppleIntelTGLGraphicsMTLDriver. Resolve the driver's
+// __TEXT range once and replace the per-call symbolication with a range check while
+// preserving the original descriptor-copy/fixup behavior.
+typedef id (*Wxeg4DescriptorFn)(id, SEL);
+static uintptr_t gWxeg4MtlDriverLo = 0, gWxeg4MtlDriverHi = 0;
+static Wxeg4DescriptorFn gWxeg4NativePass = NULL, gWxeg4NativeAttachment = NULL;
+static Wxeg4DescriptorFn gWxeg4RealRender = NULL, gWxeg4FakeRender = NULL;
+static Wxeg4DescriptorFn gWxeg4OrigRenderPass = NULL, gWxeg4OrigRender = NULL, gWxeg4OrigAttachment = NULL;
+static __thread uint8_t gWxeg4PassStorage[0xc0] __attribute__((aligned(16)));
+static __thread uint64_t gWxeg4AttachmentStorage;
+
+static void wxeg4ResolveMtlDriverRange(void) {
+    static const char suffix[] = "/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver";
+    const size_t k = sizeof(suffix) - 1;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const size_t n = strlen(name);
+        if (n < k || strcmp(name + n - k, suffix) != 0) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        const struct load_command *lc = (const struct load_command *)(h + 1);
+        for (uint32_t j = 0; j < h->ncmds; j++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                    gWxeg4MtlDriverLo = (uintptr_t)h + (uintptr_t)seg->vmaddr;
+                    gWxeg4MtlDriverHi = gWxeg4MtlDriverLo + (uintptr_t)seg->vmsize;
+                    return;
+                }
+            }
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+        }
+    }
+}
+
+static inline BOOL wxeg4CallerInMtlDriver(void *ret) {
+    const uintptr_t p = (uintptr_t)ret;
+    return gWxeg4MtlDriverHi > gWxeg4MtlDriverLo && p >= gWxeg4MtlDriverLo && p < gWxeg4MtlDriverHi;
+}
+
+static void *wxeg4FindLocalSymbol(const char *name) {
+    void *anchor = dlsym(RTLD_DEFAULT, "xe_install_descriptor_placement");
+    if (!anchor) return NULL;
+    Dl_info info;
+    if (!dladdr(anchor, &info) || !info.dli_fbase) return NULL;
+    const struct mach_header_64 *h = (const struct mach_header_64 *)info.dli_fbase;
+    if (h->magic != MH_MAGIC_64) return NULL;
+    const struct load_command *lc = (const struct load_command *)(h + 1);
+    const struct symtab_command *sym = NULL;
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        if (lc->cmd == LC_SYMTAB) { sym = (const struct symtab_command *)lc; break; }
+        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    }
+    if (!sym) return NULL;
+    const struct nlist_64 *nl = (const struct nlist_64 *)((const char *)h + sym->symoff);
+    const char *str = (const char *)h + sym->stroff;
+    for (uint32_t i = 0; i < sym->nsyms; i++) {
+        if (nl[i].n_un.n_strx && strcmp(str + nl[i].n_un.n_strx, name) == 0)
+            return (void *)((const char *)h + nl[i].n_value);
+    }
+    return NULL;
+}
+
+static id wxeg4FastRenderPass(id self, SEL _cmd) {
+    if (!gWxeg4NativePass) return gWxeg4OrigRenderPass ? gWxeg4OrigRenderPass(self, _cmd) : nil;
+    id native = gWxeg4NativePass(self, _cmd);
+    if (native && wxeg4CallerInMtlDriver(__builtin_return_address(0))) {
+        uint8_t *src = (uint8_t *)native;
+        uint8_t *dst = gWxeg4PassStorage;
+        memcpy(dst, src, 0xc0);
+        dst[0x29] = src[0x2a];
+        dst[0x2a] = src[0x2b];
+        dst[0x2b] = 0;
+        return (id)dst;
+    }
+    return native;
+}
+
+static id wxeg4FastRender(id self, SEL _cmd) {
+    if (!gWxeg4RealRender) return gWxeg4OrigRender ? gWxeg4OrigRender(self, _cmd) : nil;
+    id native = gWxeg4RealRender(self, _cmd);
+    if (native && wxeg4CallerInMtlDriver(__builtin_return_address(0))) {
+        const uint64_t v = *(const uint64_t *)((const uint8_t *)native + 0xe0);
+        if (v & 0xaULL) return gWxeg4OrigRender ? gWxeg4OrigRender(self, _cmd) : native;
+        const uint64_t r12 = ((v >> 5) & 0xFFFFFFFFF8000000ULL) |
+                             (uint64_t)((uint32_t)(v >> 2) & 0x7fffffcU) |
+                             (v & 1ULL) | ((v >> 1) & 2ULL);
+        id fake = gWxeg4FakeRender ? gWxeg4FakeRender(self, _cmd) : nil;
+        if (fake) *(uint64_t *)((uint8_t *)fake + 0xd0) = r12;
+        return fake ? fake : native;
+    }
+    return native;
+}
+
+static id wxeg4FastAttachment(id self, SEL _cmd) {
+    if (!gWxeg4NativeAttachment) return gWxeg4OrigAttachment ? gWxeg4OrigAttachment(self, _cmd) : nil;
+    id native = gWxeg4NativeAttachment(self, _cmd);
+    if (native && wxeg4CallerInMtlDriver(__builtin_return_address(0))) {
+        const uint64_t rcx = *(const uint64_t *)native;
+        if (rcx & 0x1000000002ULL) return gWxeg4OrigAttachment ? gWxeg4OrigAttachment(self, _cmd) : native;
+        gWxeg4AttachmentStorage = (rcx & 1ULL) | ((rcx >> 1) & 0x7fffffeULL) |
+                                  ((rcx >> 5) & 0x78000000ULL) |
+                                  ((rcx >> 6) & 0xFFFFFFFF80000000ULL);
+        return (id)&gWxeg4AttachmentStorage;
+    }
+    return native;
+}
+
+static void wxeg4InstallFastDescriptorWrappers(void) {
+    wxeg4ResolveMtlDriverRange();
+    void *nativePassVar = wxeg4FindLocalSymbol("_nativePass");
+    void *nativeAttachVar = wxeg4FindLocalSymbol("_nativeAttachment");
+    if (nativePassVar) gWxeg4NativePass = *(Wxeg4DescriptorFn *)nativePassVar;
+    if (nativeAttachVar) gWxeg4NativeAttachment = *(Wxeg4DescriptorFn *)nativeAttachVar;
+    void *realVar = dlsym(RTLD_DEFAULT, "real_render");
+    if (realVar) gWxeg4RealRender = *(Wxeg4DescriptorFn *)realVar;
+    gWxeg4FakeRender = (Wxeg4DescriptorFn)dlsym(RTLD_DEFAULT, "fake_render");
+    Class passCls = objc_getClass("MTLRenderPassDescriptorInternal");
+    if (passCls && gWxeg4NativePass) {
+        Method m = class_getInstanceMethod(passCls, sel_registerName("_descriptorPrivate"));
+        if (m) { gWxeg4OrigRenderPass = (Wxeg4DescriptorFn)method_getImplementation(m); method_setImplementation(m, (IMP)wxeg4FastRenderPass); }
+    }
+    Class pipeCls = objc_getClass("MTLRenderPipelineDescriptorInternal");
+    if (pipeCls && gWxeg4RealRender && gWxeg4FakeRender) {
+        Method m = class_getInstanceMethod(pipeCls, sel_registerName("_descriptorPrivate"));
+        if (m) { gWxeg4OrigRender = (Wxeg4DescriptorFn)method_getImplementation(m); method_setImplementation(m, (IMP)wxeg4FastRender); }
+    }
+    Class attCls = objc_getClass("MTLRenderPipelineColorAttachmentDescriptorInternal");
+    if (attCls && gWxeg4NativeAttachment) {
+        Method m = class_getInstanceMethod(attCls, sel_registerName("_descriptorPrivate"));
+        if (m) { gWxeg4OrigAttachment = (Wxeg4DescriptorFn)method_getImplementation(m); method_setImplementation(m, (IMP)wxeg4FastAttachment); }
+    }
+    if (getenv("WXEG4_DEBUG")) {
+        NSLog(@"[wxeg4] fast descriptor wrappers: pass=%d render=%d attach=%d range=%lx-%lx",
+              gWxeg4NativePass != NULL, (gWxeg4RealRender && gWxeg4FakeRender), gWxeg4NativeAttachment != NULL,
+              (unsigned long)gWxeg4MtlDriverLo, (unsigned long)gWxeg4MtlDriverHi);
+    }
+}
 
 typedef void (*SetBufFn)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger);
 typedef void (*SetOffFn)(id, SEL, NSUInteger, NSUInteger);
@@ -568,15 +716,25 @@ static id wxeg4_newTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     return res;
 }
 
+static int gWxeg4LogIOSurf = -1;
+static inline BOOL wxeg4ShouldLogIOSurf(void) {
+    int v = __atomic_load_n(&gWxeg4LogIOSurf, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *pn = getprogname();
+        v = pn && (strcmp(pn, "com.apple.WebKit.GPU") == 0 ||
+                   strcmp(pn, "test_ca_colormatrix") == 0 ||
+                   strcmp(pn, "wk_layer_inspect") == 0);
+        __atomic_store_n(&gWxeg4LogIOSurf, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
 static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor *desc, IOSurfaceRef surf, NSUInteger plane) {
     id res = orig_newTexWithDescIOSurface ? orig_newTexWithDescIOSurface(self, _cmd, desc, surf, plane) : nil;
     if (!res) {
         wxeg4LogTexture("newTexIOSurface-NIL", desc, surf, plane, res, YES);
-    } else {
-        const char *pn = getprogname();
-        if (pn && (strcmp(pn, "com.apple.WebKit.GPU") == 0 || strcmp(pn, "test_ca_colormatrix") == 0 || strcmp(pn, "wk_layer_inspect") == 0)) {
-            wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
-        }
+    } else if (wxeg4ShouldLogIOSurf()) {
+        wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
     }
     return res;
 }
@@ -846,4 +1004,6 @@ static void wxeg4_install_mtl_compat(void) {
     orig_setComputeBuffers = (void (*)(id, SEL, const id<MTLBuffer> *, const NSUInteger *, const NSUInteger *, NSRange))
         swizzleIfMatching(encCls, @selector(setBuffers:offsets:attributeStrides:withRange:),
                           "v56@0:8r^@16r^Q24r^Q32{_NSRange=QQ}40", (IMP)wxeg4_setComputeBuffersOffsetsStridesRange);
+
+    wxeg4InstallFastDescriptorWrappers();
 }
