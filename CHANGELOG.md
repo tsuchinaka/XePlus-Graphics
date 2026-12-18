@@ -4,6 +4,7 @@
 
 ### Changed
 
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: split slow-PSO diagnostics into `wait=` (time queued on the PSO gate) and `work=` (async submission plus completion wait), so gate contention is not mistaken for compile time.
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: cache IOSurface-backed `MTLTexture` wrappers per process (bounded 16 entries, keyed by device, IOSurface ID, plane and full texture descriptor). Recycled IOSurface pools in WindowServer and Chromium reuse one texture instead of `IOAccelResourceCreate`/`ioAccelResourceFinalize` kernel round trips every frame. Set `WXEG4_TEX_CACHE=0` to disable.
 - `extras/mtl-compat/test_mtl_compat.m`: cover IOSurface texture reuse/rendering and descriptor keying (requires `-framework IOSurface`).
 

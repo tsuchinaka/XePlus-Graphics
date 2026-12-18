@@ -236,6 +236,8 @@ static uint64_t gWxeg4CompileOverlap = 0;
 static uint64_t gWxeg4PsoSanitizedCount = 0;
 static uint64_t gWxeg4PsoSlowCount = 0;
 static uint64_t gWxeg4PsoTotalNs = 0;
+static uint64_t gWxeg4PsoGateWaitNs = 0;
+static uint64_t gWxeg4PsoWorkNs = 0;
 static uint64_t gWxeg4PsoMaxNs = 0;
 static const uint64_t kWxeg4PsoSlowNs = 100000000ULL; // 100 ms
 
@@ -251,11 +253,17 @@ static inline void wxeg4PsoGateWait(void) {
 static inline void wxeg4PsoGateSignal(void) {
     if (gWxeg4PsoGate) dispatch_semaphore_signal(gWxeg4PsoGate);
 }
-static void wxeg4PsoRecord(uint64_t startNs, const char *kind) {
+static void wxeg4PsoRecord(uint64_t startNs, uint64_t workStartNs, const char *kind) {
     uint64_t endNs = wxeg4PsoNowNs();
     uint64_t dt = endNs >= startNs ? endNs - startNs : 0;
+    // startNs includes time queued on the PSO gate. workStartNs is taken
+    // after gate acquisition; work covers async submission and completion wait.
+    uint64_t waitNs = workStartNs >= startNs ? workStartNs - startNs : 0;
+    uint64_t workNs = endNs >= workStartNs ? endNs - workStartNs : 0;
     __atomic_add_fetch(&gWxeg4PsoSyncCount, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&gWxeg4PsoTotalNs, dt, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gWxeg4PsoGateWaitNs, waitNs, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gWxeg4PsoWorkNs, workNs, __ATOMIC_RELAXED);
     uint64_t curMax = __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED);
     while (dt > curMax &&
            !__atomic_compare_exchange_n(&gWxeg4PsoMaxNs, &curMax, dt, false,
@@ -268,12 +276,13 @@ static void wxeg4PsoRecord(uint64_t startNs, const char *kind) {
             uint64_t total = __atomic_load_n(&gWxeg4PsoSyncCount, __ATOMIC_RELAXED);
             uint64_t savedNs = __atomic_load_n(&gWxeg4PsoTotalNs, __ATOMIC_RELAXED);
             uint64_t sanitized = __atomic_load_n(&gWxeg4PsoSanitizedCount, __ATOMIC_RELAXED);
-            NSLog(@"[wxeg4] slow %s PSO %.1f ms (sync=%llu slow=%llu sanitized=%llu overlap=%llu total=%.1f s max=%.1f ms)",
+            NSLog(@"[wxeg4] slow %s PSO %.1f ms (sync=%llu slow=%llu sanitized=%llu overlap=%llu total=%.1f s max=%.1f ms wait=%.1f ms work=%.1f ms)",
                   kind, dt / 1e6, (unsigned long long)total, (unsigned long long)slow,
                   (unsigned long long)sanitized,
                   (unsigned long long)__atomic_load_n(&gWxeg4CompileOverlap, __ATOMIC_RELAXED),
                   savedNs / 1e9,
-                  __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED) / 1e6);
+                  __atomic_load_n(&gWxeg4PsoMaxNs, __ATOMIC_RELAXED) / 1e6,
+                  waitNs / 1e6, workNs / 1e6);
         }
     }
 }
@@ -539,6 +548,7 @@ static id wxeg4_newComputePSO(
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
+    uint64_t workStartNs = wxeg4PsoNowNs();
     id res = nil;
     if (wxeg4OverlapCompile(orig_newComputePSOAsync)) {
         __block Wxeg4CompileSlot slot;
@@ -555,7 +565,7 @@ static id wxeg4_newComputePSO(
         res = orig_newComputePSO(self, _cmd, useDesc, useOpts, refl, &localErr);
     }
     wxeg4PsoGateSignal();
-    wxeg4PsoRecord(startNs, "compute");
+    wxeg4PsoRecord(startNs, workStartNs, "compute");
     if (err) *err = localErr;
     if (!res || localErr) {
         wxeg4LogError("newComputePSO", localErr, (unsigned long long)opts);
@@ -603,6 +613,7 @@ static id wxeg4_newRenderPSOSimple(
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
+    uint64_t workStartNs = wxeg4PsoNowNs();
     id res = nil;
     if (wxeg4OverlapCompile(orig_newRenderPSOSimpleAsync)) {
         __block Wxeg4CompileSlot slot;
@@ -619,7 +630,7 @@ static id wxeg4_newRenderPSOSimple(
         res = orig_newRenderPSOSimple(self, _cmd, useDesc, &localErr);
     }
     wxeg4PsoGateSignal();
-    wxeg4PsoRecord(startNs, "render");
+    wxeg4PsoRecord(startNs, workStartNs, "render");
     if (err) *err = localErr;
     if (!res || localErr) {
         wxeg4LogError("newRenderPSOSimple", localErr, 0);
@@ -638,6 +649,7 @@ static id wxeg4_newRenderPSO(
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
+    uint64_t workStartNs = wxeg4PsoNowNs();
     id res = nil;
     if (wxeg4OverlapCompile(orig_newRenderPSOAsync)) {
         __block Wxeg4CompileSlot slot;
@@ -654,7 +666,7 @@ static id wxeg4_newRenderPSO(
         res = orig_newRenderPSO(self, _cmd, useDesc, useOpts, refl, &localErr);
     }
     wxeg4PsoGateSignal();
-    wxeg4PsoRecord(startNs, "render");
+    wxeg4PsoRecord(startNs, workStartNs, "render");
     if (err) *err = localErr;
     if (!res || localErr) {
         wxeg4LogError("newRenderPSO", localErr, (unsigned long long)opts);
