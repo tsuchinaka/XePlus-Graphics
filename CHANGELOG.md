@@ -1,12 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.0.4
+
+Use with XePlus 0.0.4.
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
+### Highlights
+
+- **Sandboxed Tahoe VP9 adapter:** the Tahoe VA bundle adapter now embeds its donor VA driver, `TGLVA` and `P` images in `__TEXT` sections and maps them itself. `com.apple.WebKit.GPU` cannot `mmap` the donor files under `/Library/GPUBundles`, so VP9 sessions and their hardware HCP submissions now work in sandboxed WebGL/video clients as well as `VTDecoderXPCService`.
+- **Metal shim hot-path updates:** per-process IOSurface-backed `MTLTexture` cache, split `wait=`/`work=` slow-PSO timings for compile-gate diagnosis, and documentation aligned with XePlus 0.0.4's generic signed GPU-bundle access policy.
+
+### Added
+
+- `extras/va-compat/tgl_vp9_adapter.cpp`: embed the untouched donor `AppleIntelTGLGraphicsVADriver.orig`, `TGLVA` and `P` in `__TEXT` sections (`__xe_donor`, `__xe_tglva`, `__xe_p`) and load them through the adapter's own dyld/rebasing/TLS loader, resolving local `dyld`/`dladdr`/`dlopen`/`dlsym` calls to the embedded images before running their initializers. The donor files remain present and byte-identical under `Contents/Resources/Donor/` for provenance.
 
 ### Changed
 
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: split slow-PSO diagnostics into `wait=` (time queued on the PSO gate) and `work=` (async submission plus completion wait), so gate contention is not mistaken for compile time.
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: cache IOSurface-backed `MTLTexture` wrappers per process (bounded 16 entries, keyed by device, IOSurface ID, plane and full texture descriptor). Recycled IOSurface pools in WindowServer and Chromium reuse one texture instead of `IOAccelResourceCreate`/`ioAccelResourceFinalize` kernel round trips every frame. Set `WXEG4_TEX_CACHE=0` to disable.
 - `extras/mtl-compat/test_mtl_compat.m`: cover IOSurface texture reuse/rendering and descriptor keying (requires `-framework IOSurface`).
+- `extras/mtl-compat/README.md`: document that XePlus 0.0.4's generic GPU-bundle policy admits any validly signed client without a per-app allowlist.
+
+### Fixed
+
+- `com.apple.WebKit.GPU`: VP9 hardware decode submissions no longer fail when the sandbox denies mapping the donor VA companion files; the signed Tahoe VA adapter maps the embedded copies instead (verified in sandboxed `WebKit.GPU` and `VTDecoderXPCService`).
 
 ## 0.0.3
 
