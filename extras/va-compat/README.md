@@ -6,8 +6,13 @@ It adds hardware VP9 decode on Tiger Lake under Tahoe by combining the
 original Tiger Lake VA driver with Tahoe's system Ice Lake VA driver:
 
 - The original TGL VA driver and its `TGLVA`/`P` companions are kept byte-identical
-  under `Contents/Resources/Donor/` and serve every non-VP9 session
-  (H.264, HEVC, and all existing driver behavior).
+  under `Contents/Resources/Donor/`, and the same bytes are embedded in the adapter's
+  `__TEXT` (`__xe_donor`, `__xe_tglva`, `__xe_p`). They serve every non-VP9
+  session (H.264, HEVC, and all existing driver behavior). WebKit.GPU's sandbox
+  blocks `mmap()` of donor files under `/Library/GPUBundles`, so the adapter maps
+  the embedded copies itself, applies their rebases/binds/TLS setup, and exposes
+  them through local `dyld`/`dladdr`/`dlopen`/`dlsym` wrappers before running
+  their initializers.
 - On load, the adapter opens Tahoe's
   `/System/Library/Extensions/AppleIntelICLGraphicsVADriver.bundle` (24.5.9 build
   offsets are checked before patching) and creates an ICL twin accelerator.
@@ -34,8 +39,12 @@ The checked-in Tahoe payload already contains the signed adapter and sealed
 bundle. To rebuild it with the XePlus Software Signing chain:
 
 ```sh
+DONOR=payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=11.0 -O2 -dynamiclib \
-  -fno-omit-frame-pointer -o /tmp/tgl_vp9_adapter.dylib tgl_vp9_adapter.cpp -ldl
+  -fno-omit-frame-pointer -o /tmp/tgl_vp9_adapter.dylib extras/va-compat/tgl_vp9_adapter.cpp -ldl \
+  -Wl,-sectcreate,__TEXT,__xe_donor,"$DONOR/AppleIntelTGLGraphicsVADriver.orig" \
+  -Wl,-sectcreate,__TEXT,__xe_tglva,"$DONOR/TGLVA" \
+  -Wl,-sectcreate,__TEXT,__xe_p,"$DONOR/P"
 codesign --force --sign "XePlus Software Signing" --keychain "$KC" \
   --identifier com.apple.AppleIntelTGLGraphicsVADriver --timestamp=none /tmp/tgl_vp9_adapter.dylib
 # replace Contents/MacOS/AppleIntelTGLGraphicsVADriver in the Tahoe VA bundle
@@ -44,8 +53,9 @@ codesign --force --sign "XePlus Software Signing" --keychain "$KC" --timestamp=n
 ```
 
 The bundle's `Contents/Resources/Donor/{AppleIntelTGLGraphicsVADriver.orig,TGLVA,P}`
-must remain the untouched MOD-signed donor binaries. The signed adapter hash and
-source hash are recorded in `docs/payload-provenance.json` under
+must remain the untouched MOD-signed donor binaries; they are the inputs to the
+`-sectcreate` flags and stay in the bundle for provenance. The signed adapter
+hash and source hash are recorded in `docs/payload-provenance.json` under
 `tahoe_vp9_adapter`.
 
 ## Provenance

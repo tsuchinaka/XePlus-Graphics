@@ -28,11 +28,16 @@ class Vp9AdapterTests(unittest.TestCase):
         source = (ROOT / self.adapter['source_file']).read_bytes()
         for token in (
             b'appleGvaTested',
-            b'../Resources/Donor/AppleIntelTGLGraphicsVADriver.orig',
+            b'__xe_donor',
+            b'__xe_tglva',
+            b'__xe_p',
+            b'xeDyldImageCount',
+            b'xeDladdr',
+            b'xeTlvBootstrap',
+            b'__tlv_bootstrap',
             b'/System/Library/Extensions/AppleIntelICLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelICLGraphicsVADriver',
             b'0x792250',
             b'0x78a0c0',
-            b'AppleIntelTGLGraphicsVADriver.orig',
             b'0x73800004',
             b'0x73810002',
             b'0x738a0001',

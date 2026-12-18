@@ -648,18 +648,18 @@
     }
   },
   "tahoe_vp9_adapter": {
-    "contract": "Tahoe VP9 hardware decode: the signed Tahoe VA bundle adapter keeps the original Tiger Lake VA driver (donor under Contents/Resources/Donor with unchanged TGLVA/P companions) for H.264/HEVC sessions, creates an ICL twin accelerator from the system AppleIntelICLGraphicsVADriver, appends its VP9 template entry (type 1, value 0x1000) to the accelerator description, routes VP9 sessions to the twin, and converts the twin's Gen11 HCP batches to the Gen12 layout before submission.",
+    "contract": "Tahoe VP9 hardware decode: the signed Tahoe VA bundle adapter embeds the original Tiger Lake VA driver and its TGLVA/P companions in __TEXT sections, maps and relocates that graph itself (exposing local dyld/dladdr/dlopen/dlsym/TLS wrappers) because WebKit.GPU blocks mmap of donor files, keeps the untouched MOD-signed donor binaries under Contents/Resources/Donor, creates an ICL twin accelerator from the system AppleIntelICLGraphicsVADriver, appends its VP9 template entry (type 1, value 0x1000) to the accelerator description, routes VP9 sessions to the twin, and converts the twin Gen11 HCP batches to the Gen12 layout before submission.",
     "source_file": "extras/va-compat/tgl_vp9_adapter.cpp",
-    "source_sha256": "d8f3d70282eaaaaec3fbe66d94437dbfe5877331d5fbcfa657dd52e8a9c68a2e",
+    "source_sha256": "882f2b0c63f4f09329c866a8a642f5fc54e176d1a543139893d1236142d04404",
     "signed_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
-    "signed_sha256": "c4731afb0d23a5cb5ec669b7ce651d3657fe2466589ae9cf9e6829c90df10ba0",
+    "signed_sha256": "8653e2460e64ef13c5a4ec3e0df0cbc90cb70dcfc431afbed2b21f9c10d85705",
     "donor_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/AppleIntelTGLGraphicsVADriver.orig",
     "donor_sha256": "3eb19591d8b00c84771f3055f33c4765c33916bf56ea203283de9e6fe2a1cffd",
     "donor_tglva_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/TGLVA",
     "donor_tglva_sha256": "390991b3a0467c0f98992b90e2ec64b0218b551d3348fc54cc03df15aaf46500",
     "donor_p_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/P",
     "donor_p_sha256": "afcad7178464791ef1d0049fcad46a8dc8b0c6af7176c9c70c0524a380879e4a",
-    "acceptance": "Signed with the XePlus Software Signing chain preserving identifier com.apple.AppleIntelTGLGraphicsVADriver; enclosing Tahoe VA bundle sealed with the same chain. Tested AppleGVA source version 113.56 and system AppleIntelICLGraphicsVADriver 24.5.9 (25G342); other versions stay on the stock driver path.",
+    "acceptance": "Signed with the XePlus Software Signing chain preserving identifier com.apple.AppleIntelTGLGraphicsVADriver; enclosing Tahoe VA bundle sealed with the same chain. Tested AppleGVA source version 113.56 and system AppleIntelICLGraphicsVADriver 24.5.9 (25G342); other versions stay on the stock driver path. Verified in sandboxed com.apple.WebKit.GPU (embedded donor mapped with 0 unresolved symbols, hardware VP9 batches converted) and in VTDecoderXPCService (H.264 30/30 and VP9 60/60).",
     "reference": "VP9 twin routing and Gen11-to-Gen12 HCP conversion approach informed by NootedYellow tools/nyva (umeow0716, Thou Shalt Not Profit License 1.0)."
   }
 }

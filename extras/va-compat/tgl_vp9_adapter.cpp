@@ -1,32 +1,34 @@
 // XePlus Tahoe VP9 VA adapter.
 // Routes VP9 sessions to a twin accelerator built by Tahoe's system ICL VA
 // driver and converts its Gen11 HCP commands to Gen12 before submission; all
-// other sessions stay on the original TGL VA driver (preserved as
-// Contents/Resources/AppleIntelTGLGraphicsVADriver.orig).
+// other sessions stay on the original TGL VA driver. The stock TGL driver,
+// TGLVA and P are linked into __TEXT sections and mapped from memory so
+// WebKit.GPU's sandbox never needs to mmap additional bundle files.
 //
 // Portions of the VP9 twin, Gen11->Gen12 command conversion and ICL build
 // offsets derive from NootedYellow tools/nyva (umeow0716), licensed under the
 // Thou Shalt Not Profit License 1.0; see THIRD_PARTY.md and docs/SOURCES.md.
 #include <dlfcn.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <string>
 #include <vector>
 #include <mutex>
 #include <utility>
-
-#ifndef TGL_ORIG_NAME
-#define TGL_ORIG_NAME "../Resources/Donor/AppleIntelTGLGraphicsVADriver.orig"
-#endif
 
 extern "C" int AVD_CreateAVDAccelerator(void **, const void *, void *);
 extern "C" int AVD_DestroyAVDAccelerator(void *);
@@ -85,29 +87,718 @@ struct Description {
 Create driverCreate;
 Destroy driverDestroy;
 uintptr_t driverBase;
-bool driverTried;
 GetParameter driverGetParameter;
 
-// Load stock TGL VA driver sitting next to this image.
-bool loadDriver() {
-	if (driverCreate && driverDestroy) return true;
-	if (driverTried) return false;
-	driverTried = true;
+// ---- embedded donor loader ----
+// WebKit.GPU's sandbox permits reading /Library/GPUBundles but refuses to
+// mmap() any file in the bundle except the plugin AppleGVA itself loaded.
+// The stock TGL driver, TGLVA and P are therefore linked into this image
+// (__TEXT,__xe_donor/__xe_tglva/__xe_p) and mapped from those sections.
+// TGLVA/P also walk the dyld image list and call dladdr/dlopen on their own
+// image, so the embedded graph is exposed through local wrappers below.
+
+struct EmbeddedImage;
+
+struct EmbeddedSection {
+	std::string segname;
+	std::string sectname;
+	uint64_t addr = 0;
+	uint64_t size = 0;
+	uint32_t offset = 0;
+};
+
+struct EmbeddedDep {
+	EmbeddedImage *image = nullptr;
+	void *handle = nullptr;
+};
+
+struct EmbeddedImage {
+	std::string path;
+	const uint8_t *source = nullptr;
+	size_t sourceSize = 0;
+	uintptr_t base = 0;
+	intptr_t slide = 0;
+	size_t span = 0;
+	std::vector<segment_command_64> segments;
+	std::vector<EmbeddedSection> sections;
+	std::vector<std::string> depNames;
+	std::vector<EmbeddedDep> deps;
+	std::map<std::string, void *> exports;
+	dyld_info_command dyldInfo {};
+	symtab_command symtab {};
+	bool hasDyldInfo = false;
+	bool hasSymtab = false;
+	uint32_t tlsSlot = 0;
+	int initState = 0;
+};
+
+struct BlobSource {
+	std::string path;
+	const uint8_t *data = nullptr;
+	size_t size = 0;
+};
+
+struct TlsSlotInfo {
+	pthread_key_t key {};
+	size_t size = 0;
+	bool ready = false;
+};
+
+static std::vector<std::unique_ptr<EmbeddedImage>> gImages;
+static std::vector<EmbeddedImage *> gImageOrder;
+static std::map<std::string, EmbeddedImage *> gImageByPath;
+static std::map<std::string, BlobSource> gBlobs;
+static TlsSlotInfo gTlsSlots[32];
+static uint32_t gTlsUsed = 0;
+static size_t gUnresolved = 0;
+static int gUnresolvedLogs = 0;
+
+using RealImageCount = uint32_t (*)();
+using RealGetImageHeader = const mach_header *(*)(uint32_t);
+using RealGetImageSlide = intptr_t (*)(uint32_t);
+using RealGetImageName = const char *(*)(uint32_t);
+using RealDlopen = void *(*)(const char *, int);
+using RealDlsym = void *(*)(void *, const char *);
+using RealDlclose = int (*)(void *);
+using RealDladdr = int (*)(const void *, Dl_info *);
+
+static RealImageCount gRealImageCount;
+static RealGetImageHeader gRealGetImageHeader;
+static RealGetImageSlide gRealGetImageSlide;
+static RealGetImageName gRealGetImageName;
+static RealDlopen gRealDlopen;
+static RealDlsym gRealDlsym;
+static RealDlclose gRealDlclose;
+static RealDladdr gRealDladdr;
+
+static bool readUleb128(const uint8_t *&p, const uint8_t *end, uint64_t &value) {
+	value = 0;
+	unsigned shift = 0;
+	while (p < end) {
+		const uint8_t byte = *p++;
+		if (shift < 64) value |= uint64_t(byte & 0x7f) << shift;
+		if (!(byte & 0x80)) return true;
+		shift += 7;
+		if (shift > 70) return false;
+	}
+	return false;
+}
+
+static bool readSleb128(const uint8_t *&p, const uint8_t *end, int64_t &value) {
+	uint64_t raw = 0;
+	unsigned shift = 0;
+	uint8_t byte = 0;
+	while (p < end) {
+		byte = *p++;
+		if (shift < 64) raw |= uint64_t(byte & 0x7f) << shift;
+		shift += 7;
+		if (!(byte & 0x80)) {
+			if (shift < 64 && (byte & 0x40)) raw |= ~uint64_t(0) << shift;
+			value = static_cast<int64_t>(raw);
+			return true;
+		}
+		if (shift > 70) return false;
+	}
+	return false;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void *xeTlvBootstrap(void *raw) {
+	auto *descriptor = static_cast<uintptr_t *>(raw);
+	if (!descriptor) return nullptr;
+	const uintptr_t slot = descriptor[1];
+	const uintptr_t offset = descriptor[2];
+	if (slot == 0 || slot > gTlsUsed) return nullptr;
+	TlsSlotInfo &info = gTlsSlots[slot - 1];
+	if (!info.ready) return nullptr;
+	void *block = pthread_getspecific(info.key);
+	if (!block) {
+		block = calloc(1, info.size);
+		if (!block) return nullptr;
+		pthread_setspecific(info.key, block);
+	}
+	return static_cast<uint8_t *>(block) + offset;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void xeUnexpectedStubBinder() {
+	logmsg("dyld_stub_binder reached with unresolved lazy symbol");
+	abort();
+}
+
+extern "C" __attribute__((visibility("hidden"))) uint32_t xeDyldImageCount() {
+	const uint32_t real = gRealImageCount ? gRealImageCount() : 0;
+	return real + static_cast<uint32_t>(gImageOrder.size());
+}
+
+extern "C" __attribute__((visibility("hidden"))) const mach_header *xeDyldGetImageHeader(uint32_t index) {
+	const uint32_t real = gRealImageCount ? gRealImageCount() : 0;
+	if (index < real) return gRealGetImageHeader ? gRealGetImageHeader(index) : nullptr;
+	const size_t i = index - real;
+	if (i >= gImageOrder.size()) return nullptr;
+	return reinterpret_cast<const mach_header *>(gImageOrder[i]->base);
+}
+
+extern "C" __attribute__((visibility("hidden"))) intptr_t xeDyldGetImageSlide(uint32_t index) {
+	const uint32_t real = gRealImageCount ? gRealImageCount() : 0;
+	if (index < real) return gRealGetImageSlide ? gRealGetImageSlide(index) : 0;
+	const size_t i = index - real;
+	if (i >= gImageOrder.size()) return 0;
+	return gImageOrder[i]->slide;
+}
+
+extern "C" __attribute__((visibility("hidden"))) const char *xeDyldGetImageName(uint32_t index) {
+	const uint32_t real = gRealImageCount ? gRealImageCount() : 0;
+	if (index < real) return gRealGetImageName ? gRealGetImageName(index) : nullptr;
+	const size_t i = index - real;
+	if (i >= gImageOrder.size()) return nullptr;
+	return gImageOrder[i]->path.c_str();
+}
+
+static EmbeddedImage *embeddedImageForHandle(void *handle) {
+	for (EmbeddedImage *image : gImageOrder)
+		if (reinterpret_cast<void *>(image) == handle) return image;
+	return nullptr;
+}
+
+static EmbeddedImage *embeddedImageForAddress(const void *address, uintptr_t &offset) {
+	const uintptr_t a = reinterpret_cast<uintptr_t>(address);
+	for (EmbeddedImage *image : gImageOrder) {
+		if (a >= image->base && a < image->base + image->span) {
+			offset = a - image->base;
+			return image;
+		}
+	}
+	return nullptr;
+}
+
+extern "C" __attribute__((visibility("hidden"))) int xeDladdr(const void *address, Dl_info *info) {
+	uintptr_t offset = 0;
+	EmbeddedImage *image = address && info ? embeddedImageForAddress(address, offset) : nullptr;
+	if (!image) return gRealDladdr ? gRealDladdr(address, info) : 0;
+	memset(info, 0, sizeof(*info));
+	info->dli_fname = image->path.c_str();
+	info->dli_fbase = reinterpret_cast<void *>(image->base);
+	const uintptr_t a = reinterpret_cast<uintptr_t>(address);
+	const std::pair<const std::string, void *> *best = nullptr;
+	uintptr_t bestAddr = 0;
+	for (const auto &entry : image->exports) {
+		const uintptr_t value = reinterpret_cast<uintptr_t>(entry.second);
+		if (value <= a && (!best || value > bestAddr)) {
+			best = &entry;
+			bestAddr = value;
+		}
+	}
+	if (best) {
+		info->dli_sname = best->first.c_str();
+		info->dli_saddr = reinterpret_cast<void *>(bestAddr);
+	}
+	return 1;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void *xeDlopen(const char *path, int flags) {
+	if (path) {
+		auto it = gImageByPath.find(path);
+		if (it != gImageByPath.end()) return reinterpret_cast<void *>(it->second);
+	}
+	return gRealDlopen ? gRealDlopen(path, flags) : nullptr;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void *xeDlsym(void *handle, const char *symbol) {
+	if (symbol) {
+		if (EmbeddedImage *image = embeddedImageForHandle(handle)) {
+			auto it = image->exports.find(symbol);
+			if (it == image->exports.end()) {
+				const std::string machName = std::string("_") + symbol;
+				it = image->exports.find(machName);
+			}
+			if (it != image->exports.end()) return it->second;
+			return nullptr;
+		}
+	}
+	return gRealDlsym ? gRealDlsym(handle, symbol) : nullptr;
+}
+
+extern "C" __attribute__((visibility("hidden"))) int xeDlclose(void *handle) {
+	if (embeddedImageForHandle(handle)) return 0;
+	return gRealDlclose ? gRealDlclose(handle) : 0;
+}
+
+static const EmbeddedSection *findSection(const EmbeddedImage *image, const char *name) {
+	for (const auto &section : image->sections)
+		if (section.sectname == name) return &section;
+	return nullptr;
+}
+
+static bool findOwnSection(const char *name, const uint8_t **data, size_t *size) {
+	Dl_info self {};
+	if (!dladdr(reinterpret_cast<void *>(&AVD_CreateAVDAccelerator), &self) || !self.dli_fbase) return false;
+	const auto *header = reinterpret_cast<const mach_header_64 *>(self.dli_fbase);
+	if (header->magic != MH_MAGIC_64) return false;
+	const auto *base = reinterpret_cast<const uint8_t *>(self.dli_fbase);
+	const load_command *command = reinterpret_cast<const load_command *>(header + 1);
+	uint64_t textVmaddr = 0;
+	for (uint32_t c = 0; c < header->ncmds; c++) {
+		if (command->cmd == LC_SEGMENT_64) {
+			const auto *segment = reinterpret_cast<const segment_command_64 *>(command);
+			if (!strcmp(segment->segname, "__TEXT")) textVmaddr = segment->vmaddr;
+			const auto *sections = reinterpret_cast<const section_64 *>(segment + 1);
+			for (uint32_t s = 0; s < segment->nsects; s++) {
+				if (strcmp(sections[s].sectname, name) == 0) {
+					*data = base + (sections[s].addr - textVmaddr);
+					*size = static_cast<size_t>(sections[s].size);
+					return true;
+				}
+			}
+		}
+		command = reinterpret_cast<const load_command *>(reinterpret_cast<const uint8_t *>(command) + command->cmdsize);
+	}
+	return false;
+}
+
+static EmbeddedImage *mapEmbedded(const std::string &path, const uint8_t *bytes, size_t size) {
+	if (!bytes || size < sizeof(mach_header_64)) { logmsg("embedded %s too small", path.c_str()); return nullptr; }
+	mach_header_64 header {};
+	memcpy(&header, bytes, sizeof(header));
+	if (header.magic != MH_MAGIC_64 || header.cputype != CPU_TYPE_X86_64) {
+		logmsg("embedded %s bad header", path.c_str());
+		return nullptr;
+	}
+	auto image = std::make_unique<EmbeddedImage>();
+	image->path = path;
+	image->source = bytes;
+	image->sourceSize = size;
+	uint64_t minAddr = ~uint64_t(0), maxAddr = 0;
+	size_t offset = sizeof(mach_header_64);
+	for (uint32_t c = 0; c < header.ncmds; c++) {
+		if (offset + sizeof(load_command) > size) { logmsg("embedded %s truncated load commands", path.c_str()); return nullptr; }
+		load_command command {};
+		memcpy(&command, bytes + offset, sizeof(command));
+		if (command.cmdsize < sizeof(load_command) || offset + command.cmdsize > size) {
+			logmsg("embedded %s bad load command", path.c_str());
+			return nullptr;
+		}
+		if (command.cmd == LC_SEGMENT_64) {
+			if (command.cmdsize < sizeof(segment_command_64)) { logmsg("embedded %s short segment", path.c_str()); return nullptr; }
+			segment_command_64 segment {};
+			memcpy(&segment, bytes + offset, sizeof(segment));
+			if (segment.nsects > (command.cmdsize - sizeof(segment_command_64)) / sizeof(section_64)) {
+				logmsg("embedded %s bad section count", path.c_str());
+				return nullptr;
+			}
+			image->segments.push_back(segment);
+			if (segment.vmsize) {
+				minAddr = std::min(minAddr, segment.vmaddr);
+				maxAddr = std::max(maxAddr, segment.vmaddr + segment.vmsize);
+			}
+			// The section records follow the segment command in the source file.
+			const auto *fileSections = reinterpret_cast<const section_64 *>(bytes + offset + sizeof(segment_command_64));
+			for (uint32_t s = 0; s < segment.nsects; s++) {
+				EmbeddedSection section;
+				section.segname = std::string(segment.segname, strnlen(segment.segname, sizeof(segment.segname)));
+				section.sectname = std::string(fileSections[s].sectname, strnlen(fileSections[s].sectname, sizeof(fileSections[s].sectname)));
+				section.addr = fileSections[s].addr;
+				section.size = fileSections[s].size;
+				section.offset = fileSections[s].offset;
+				image->sections.push_back(section);
+			}
+		} else if (command.cmd == LC_DYLD_INFO_ONLY || command.cmd == LC_DYLD_INFO) {
+			if (command.cmdsize >= sizeof(dyld_info_command)) {
+				memcpy(&image->dyldInfo, bytes + offset, sizeof(image->dyldInfo));
+				image->hasDyldInfo = true;
+			}
+		} else if (command.cmd == LC_SYMTAB) {
+			if (command.cmdsize >= sizeof(symtab_command)) {
+				memcpy(&image->symtab, bytes + offset, sizeof(image->symtab));
+				image->hasSymtab = true;
+			}
+		} else if (command.cmd == LC_LOAD_DYLIB || command.cmd == LC_LOAD_WEAK_DYLIB || command.cmd == LC_REEXPORT_DYLIB) {
+			if (command.cmdsize >= sizeof(dylib_command)) {
+				dylib_command dylib {};
+				memcpy(&dylib, bytes + offset, sizeof(dylib));
+				const uint32_t nameOffset = dylib.dylib.name.offset;
+				if (nameOffset < command.cmdsize) {
+					const char *name = reinterpret_cast<const char *>(bytes + offset + nameOffset);
+					const size_t maxName = command.cmdsize - nameOffset;
+					if (strnlen(name, maxName) < maxName) image->depNames.emplace_back(name);
+				}
+			}
+		}
+		offset += command.cmdsize;
+	}
+	if (!image->hasDyldInfo || !image->hasSymtab || minAddr != 0 || maxAddr == 0) {
+		logmsg("embedded %s missing dyld info/symtab or nonzero base %#llx", path.c_str(), (unsigned long long)minAddr);
+		return nullptr;
+	}
+	const size_t page = static_cast<size_t>(getpagesize());
+	const size_t mapSize = (maxAddr + page - 1) & ~(page - 1);
+	void *memory = mmap(nullptr, mapSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (memory == MAP_FAILED)
+		memory = mmap(nullptr, mapSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+	if (memory == MAP_FAILED) {
+		logmsg("embedded %s mmap failed errno=%d", path.c_str(), errno);
+		return nullptr;
+	}
+	image->base = reinterpret_cast<uintptr_t>(memory);
+	image->slide = static_cast<intptr_t>(image->base);
+	image->span = mapSize;
+	for (const auto &segment : image->segments) {
+		if (!segment.filesize) continue;
+		if (segment.fileoff + segment.filesize > size || segment.filesize > segment.vmsize) {
+			logmsg("embedded %s segment file range invalid", path.c_str());
+			return nullptr;
+		}
+		memcpy(reinterpret_cast<void *>(image->base + segment.vmaddr), bytes + segment.fileoff, segment.filesize);
+	}
+	EmbeddedImage *result = image.get();
+	gImages.push_back(std::move(image));
+	gImageOrder.push_back(result);
+	return result;
+}
+
+static EmbeddedImage *mapEmbeddedGraph(const std::string &path, int depth = 0) {
+	auto existing = gImageByPath.find(path);
+	if (existing != gImageByPath.end()) return existing->second;
+	if (depth > 8) { logmsg("embedded graph too deep at %s", path.c_str()); return nullptr; }
+	auto blob = gBlobs.find(path);
+	if (blob == gBlobs.end()) return nullptr;
+	EmbeddedImage *image = mapEmbedded(path, blob->second.data, blob->second.size);
+	if (!image) return nullptr;
+	gImageByPath[path] = image;
+	for (const std::string &dependency : image->depNames) {
+		std::string resolved = dependency;
+		const std::string loader = "@loader_path/";
+		if (resolved.compare(0, loader.size(), loader) == 0) {
+			const auto slash = path.find_last_of('/');
+			resolved = path.substr(0, slash + 1) + resolved.substr(loader.size());
+		}
+		if (gBlobs.count(resolved)) {
+			EmbeddedImage *child = mapEmbeddedGraph(resolved, depth + 1);
+			if (!child) { logmsg("embedded dependency failed %s", resolved.c_str()); return nullptr; }
+			image->deps.push_back({child, nullptr});
+		} else {
+			void *handle = gRealDlopen ? gRealDlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL) : nullptr;
+			if (!handle) logmsg("dependency dlopen failed %s: %s", resolved.c_str(), dlerror());
+			image->deps.push_back({nullptr, handle});
+		}
+	}
+	return image;
+}
+
+static void populateExports(EmbeddedImage *image) {
+	const symtab_command &symtab = image->symtab;
+	if (!image->hasSymtab || !symtab.nsyms) return;
+	if (symtab.symoff + uint64_t(symtab.nsyms) * sizeof(nlist_64) > image->sourceSize ||
+	    symtab.stroff + symtab.strsize > image->sourceSize) {
+		logmsg("embedded %s symtab range invalid", image->path.c_str());
+		return;
+	}
+	const auto *symbols = reinterpret_cast<const nlist_64 *>(image->source + symtab.symoff);
+	const char *strings = reinterpret_cast<const char *>(image->source + symtab.stroff);
+	for (uint32_t i = 0; i < symtab.nsyms; i++) {
+		const nlist_64 &symbol = symbols[i];
+		if ((symbol.n_type & N_STAB) || (symbol.n_type & N_TYPE) != N_SECT || !(symbol.n_type & N_EXT)) continue;
+		if (symbol.n_un.n_strx == 0 || symbol.n_un.n_strx >= symtab.strsize) continue;
+		const char *name = strings + symbol.n_un.n_strx;
+		if (!*name || strnlen(name, symtab.strsize - symbol.n_un.n_strx) == symtab.strsize - symbol.n_un.n_strx) continue;
+		image->exports.emplace(name, reinterpret_cast<void *>(image->slide + symbol.n_value));
+	}
+}
+
+static bool applyRebase(EmbeddedImage *image) {
+	if (!image->hasDyldInfo) return false;
+	const dyld_info_command &info = image->dyldInfo;
+	if (info.rebase_off + info.rebase_size > image->sourceSize) return false;
+	const uint8_t *p = image->source + info.rebase_off;
+	const uint8_t *end = p + info.rebase_size;
+	uint32_t segmentIndex = 0;
+	uint64_t segmentOffset = 0;
+	auto rebaseOne = [&]() -> bool {
+		if (segmentIndex >= image->segments.size()) return false;
+		const segment_command_64 &segment = image->segments[segmentIndex];
+		if (segmentOffset + sizeof(uintptr_t) > segment.vmsize) return false;
+		auto *slot = reinterpret_cast<uintptr_t *>(image->base + segment.vmaddr + segmentOffset);
+		*slot += static_cast<uintptr_t>(image->slide);
+		segmentOffset += sizeof(uintptr_t);
+		return true;
+	};
+	while (p < end) {
+		const uint8_t byte = *p++;
+		const uint8_t opcode = byte & 0xF0;
+		const uint8_t immediate = byte & 0x0F;
+		if (opcode == 0x00) return true;
+		if (opcode == 0x10) continue; // rebase type
+		if (opcode == 0x20) {
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			segmentIndex = immediate;
+			segmentOffset = value;
+		} else if (opcode == 0x30) {
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			segmentOffset += value;
+		} else if (opcode == 0x40) {
+			segmentOffset += immediate * sizeof(uintptr_t);
+		} else if (opcode == 0x50) {
+			for (unsigned i = 0; i < immediate; i++) if (!rebaseOne()) return false;
+		} else if (opcode == 0x60) {
+			uint64_t count = 0;
+			if (!readUleb128(p, end, count)) return false;
+			for (uint64_t i = 0; i < count; i++) if (!rebaseOne()) return false;
+		} else if (opcode == 0x70) {
+			if (!rebaseOne()) return false;
+			uint64_t skip = 0;
+			if (!readUleb128(p, end, skip)) return false;
+			segmentOffset += skip;
+		} else if (opcode == 0x80) {
+			uint64_t count = 0, skip = 0;
+			if (!readUleb128(p, end, count) || !readUleb128(p, end, skip)) return false;
+			for (uint64_t i = 0; i < count; i++) {
+				if (!rebaseOne()) return false;
+				segmentOffset += skip;
+			}
+		} else {
+			logmsg("embedded %s unsupported rebase opcode %#x", image->path.c_str(), opcode);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void *lookupEmbeddedExport(const EmbeddedImage *image, const char *symbol) {
+	auto it = image->exports.find(symbol);
+	return it == image->exports.end() ? nullptr : it->second;
+}
+
+static void *resolveSymbol(EmbeddedImage *image, int ordinal, const char *symbol, bool weakStream) {
+	if (!symbol || !*symbol) return nullptr;
+	if (!strcmp(symbol, "__tlv_bootstrap")) return reinterpret_cast<void *>(&xeTlvBootstrap);
+	if (!strcmp(symbol, "dyld_stub_binder")) return reinterpret_cast<void *>(&xeUnexpectedStubBinder);
+	if (!strcmp(symbol, "__dyld_image_count")) return reinterpret_cast<void *>(&xeDyldImageCount);
+	if (!strcmp(symbol, "__dyld_get_image_header")) return reinterpret_cast<void *>(&xeDyldGetImageHeader);
+	if (!strcmp(symbol, "__dyld_get_image_vmaddr_slide")) return reinterpret_cast<void *>(&xeDyldGetImageSlide);
+	if (!strcmp(symbol, "__dyld_get_image_name")) return reinterpret_cast<void *>(&xeDyldGetImageName);
+	if (!strcmp(symbol, "_dladdr")) return reinterpret_cast<void *>(&xeDladdr);
+	if (!strcmp(symbol, "_dlopen")) return reinterpret_cast<void *>(&xeDlopen);
+	if (!strcmp(symbol, "_dlsym")) return reinterpret_cast<void *>(&xeDlsym);
+	if (!strcmp(symbol, "_dlclose")) return reinterpret_cast<void *>(&xeDlclose);
+	const char *cName = symbol[0] == '_' ? symbol + 1 : symbol;
+	void *value = nullptr;
+	if (ordinal == 0) {
+		value = lookupEmbeddedExport(image, symbol);
+	} else if (ordinal > 0 && static_cast<size_t>(ordinal) <= image->deps.size()) {
+		const EmbeddedDep &dep = image->deps[ordinal - 1];
+		if (dep.image) value = lookupEmbeddedExport(dep.image, symbol);
+		else if (dep.handle && gRealDlsym) value = gRealDlsym(dep.handle, cName);
+	} else if (ordinal < 0) {
+		// main executable (-1), flat lookup (-2), weak lookup (-3)
+		if (gRealDlsym) value = gRealDlsym(RTLD_DEFAULT, cName);
+	}
+	if (!value && gRealDlsym) value = gRealDlsym(RTLD_DEFAULT, cName);
+	if (!value && !weakStream) {
+		gUnresolved++;
+		if (gUnresolvedLogs++ < 24)
+			logmsg("embedded %s unresolved symbol %s ordinal=%d", image->path.c_str(), symbol, ordinal);
+	}
+	return value;
+}
+
+static bool applyBind(EmbeddedImage *image, uint32_t bindOffset, uint32_t bindSize, bool weakStream, bool lazyStream) {
+	if (!bindSize) return true;
+	if (uint64_t(bindOffset) + bindSize > image->sourceSize) return false;
+	const uint8_t *p = image->source + bindOffset;
+	const uint8_t *end = p + bindSize;
+	int ordinal = 0;
+	const char *symbol = nullptr;
+	int64_t addend = 0;
+	uint32_t segmentIndex = 0;
+	uint64_t segmentOffset = 0;
+	auto bindOne = [&]() -> bool {
+		if (segmentIndex >= image->segments.size()) return false;
+		const segment_command_64 &segment = image->segments[segmentIndex];
+		if (segmentOffset + sizeof(uintptr_t) > segment.vmsize) return false;
+		void **slot = reinterpret_cast<void **>(image->base + segment.vmaddr + segmentOffset);
+		void *value = resolveSymbol(image, ordinal, symbol, weakStream);
+		if (!value) *slot = nullptr;
+		else *slot = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(value) + static_cast<uintptr_t>(addend));
+		segmentOffset += sizeof(uintptr_t);
+		return true;
+	};
+	auto resetState = [&]() {
+		ordinal = 0;
+		symbol = nullptr;
+		addend = 0;
+		segmentIndex = 0;
+		segmentOffset = 0;
+	};
+	while (p < end) {
+		const uint8_t byte = *p++;
+		const uint8_t opcode = byte & 0xF0;
+		const uint8_t immediate = byte & 0x0F;
+		if (opcode == 0x00) {
+			if (lazyStream) { resetState(); continue; }
+			return true;
+		}
+		if (opcode == 0x10) {
+			ordinal = immediate;
+		} else if (opcode == 0x20) {
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			ordinal = static_cast<int>(value);
+		} else if (opcode == 0x30) {
+			ordinal = immediate == 0 ? 0 : static_cast<int>(static_cast<int8_t>(0xF0 | immediate));
+		} else if (opcode == 0x40) {
+			symbol = reinterpret_cast<const char *>(p);
+			const size_t maxLength = static_cast<size_t>(end - p);
+			if (strnlen(symbol, maxLength) == maxLength) return false;
+			p += strnlen(symbol, maxLength) + 1;
+		} else if (opcode == 0x50) {
+			// bind type; all x86_64 binds are pointer-sized
+		} else if (opcode == 0x60) {
+			int64_t value = 0;
+			if (!readSleb128(p, end, value)) return false;
+			addend = value;
+		} else if (opcode == 0x70) {
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			segmentIndex = immediate;
+			segmentOffset = value;
+		} else if (opcode == 0x80) {
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			segmentOffset += value;
+		} else if (opcode == 0x90) {
+			if (!bindOne()) return false;
+		} else if (opcode == 0xA0) {
+			if (!bindOne()) return false;
+			uint64_t value = 0;
+			if (!readUleb128(p, end, value)) return false;
+			segmentOffset += value;
+		} else if (opcode == 0xB0) {
+			if (!bindOne()) return false;
+			segmentOffset += static_cast<uint64_t>(immediate) * sizeof(uintptr_t);
+		} else if (opcode == 0xC0) {
+			uint64_t count = 0, skip = 0;
+			if (!readUleb128(p, end, count) || !readUleb128(p, end, skip)) return false;
+			for (uint64_t i = 0; i < count; i++) {
+				if (!bindOne()) return false;
+				segmentOffset += skip;
+			}
+		} else {
+			logmsg("embedded %s unsupported bind opcode %#x", image->path.c_str(), opcode);
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool setupTls(EmbeddedImage *image) {
+	const EmbeddedSection *vars = findSection(image, "__thread_vars");
+	if (!vars || vars->size < 3 * sizeof(uintptr_t)) return true;
+	if (gTlsUsed >= sizeof(gTlsSlots) / sizeof(gTlsSlots[0])) return false;
+	const uint32_t slot = ++gTlsUsed;
+	const size_t count = static_cast<size_t>(vars->size / (3 * sizeof(uintptr_t)));
+	size_t maxOffset = 0;
+	for (size_t i = 0; i < count; i++) {
+		auto *descriptor = reinterpret_cast<uintptr_t *>(image->base + vars->addr + i * 3 * sizeof(uintptr_t));
+		maxOffset = std::max(maxOffset, static_cast<size_t>(descriptor[2]));
+		descriptor[1] = slot;
+	}
+	size_t blockSize = maxOffset + 16;
+	for (const auto &section : image->sections) {
+		if (section.sectname == "__thread_bss" || section.sectname == "__thread_data")
+			blockSize = std::max(blockSize, static_cast<size_t>(section.size));
+	}
+	blockSize = (blockSize + 15) & ~size_t(15);
+	TlsSlotInfo &info = gTlsSlots[slot - 1];
+	if (pthread_key_create(&info.key, [](void *pointer) { free(pointer); }) != 0) {
+		logmsg("embedded %s TLS key failed", image->path.c_str());
+		return false;
+	}
+	info.size = blockSize;
+	info.ready = true;
+	image->tlsSlot = slot;
+	return true;
+}
+
+static void runInitializers(EmbeddedImage *image) {
+	if (!image || image->initState) return;
+	image->initState = 1;
+	for (const auto &dep : image->deps)
+		if (dep.image) runInitializers(dep.image);
+	image->initState = 2;
+	for (const auto &section : image->sections) {
+		if (section.sectname != "__mod_init_func" || section.size < sizeof(uintptr_t)) continue;
+		const size_t count = static_cast<size_t>(section.size / sizeof(uintptr_t));
+		auto *functions = reinterpret_cast<uintptr_t *>(image->base + section.addr);
+		for (size_t i = 0; i < count; i++) {
+			if (functions[i]) reinterpret_cast<void (*)()>(functions[i])();
+		}
+	}
+}
+
+static bool loadEmbeddedDriver() {
 	Dl_info self {};
 	if (!dladdr(reinterpret_cast<void *>(&AVD_CreateAVDAccelerator), &self) || !self.dli_fname) return false;
-	char path[1024];
-	strlcpy(path, self.dli_fname, sizeof(path));
-	if (auto *slash = strrchr(path, '/')) slash[1] = 0;
-	else return false;
-	strlcat(path, TGL_ORIG_NAME, sizeof(path));
-	void *driver = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	if (!driver) { logmsg("stock driver load failed: %s", dlerror()); return false; }
-	driverCreate = reinterpret_cast<Create>(dlsym(driver, "AVD_CreateAVDAccelerator"));
-	driverDestroy = reinterpret_cast<Destroy>(dlsym(driver, "AVD_DestroyAVDAccelerator"));
-	Dl_info info {};
-	if (driverCreate && dladdr(reinterpret_cast<void *>(driverCreate), &info)) driverBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
-	logmsg("stock driver loaded base=%#lx create=%p destroy=%p", (unsigned long)driverBase, (void *)driverCreate, (void *)driverDestroy);
+	gRealImageCount = reinterpret_cast<RealImageCount>(dlsym(RTLD_DEFAULT, "_dyld_image_count"));
+	gRealGetImageHeader = reinterpret_cast<RealGetImageHeader>(dlsym(RTLD_DEFAULT, "_dyld_get_image_header"));
+	gRealGetImageSlide = reinterpret_cast<RealGetImageSlide>(dlsym(RTLD_DEFAULT, "_dyld_get_image_vmaddr_slide"));
+	gRealGetImageName = reinterpret_cast<RealGetImageName>(dlsym(RTLD_DEFAULT, "_dyld_get_image_name"));
+	gRealDlopen = reinterpret_cast<RealDlopen>(dlsym(RTLD_DEFAULT, "dlopen"));
+	gRealDlsym = reinterpret_cast<RealDlsym>(dlsym(RTLD_DEFAULT, "dlsym"));
+	gRealDlclose = reinterpret_cast<RealDlclose>(dlsym(RTLD_DEFAULT, "dlclose"));
+	gRealDladdr = reinterpret_cast<RealDladdr>(dlsym(RTLD_DEFAULT, "dladdr"));
+	if (!gRealImageCount || !gRealGetImageHeader || !gRealGetImageSlide || !gRealDlopen || !gRealDlsym || !gRealDlclose || !gRealDladdr) {
+		logmsg("embedded loader could not resolve dyld/libdl functions");
+		return false;
+	}
+	const char *donorData = nullptr, *tglvaData = nullptr, *pData = nullptr;
+	size_t donorSize = 0, tglvaSize = 0, pSize = 0;
+	const uint8_t *data = nullptr;
+	if (!findOwnSection("__xe_donor", &data, &donorSize)) { logmsg("missing __xe_donor section"); return false; }
+	donorData = reinterpret_cast<const char *>(data);
+	if (!findOwnSection("__xe_tglva", &data, &tglvaSize)) { logmsg("missing __xe_tglva section"); return false; }
+	tglvaData = reinterpret_cast<const char *>(data);
+	if (!findOwnSection("__xe_p", &data, &pSize)) { logmsg("missing __xe_p section"); return false; }
+	pData = reinterpret_cast<const char *>(data);
+	std::string directory = self.dli_fname;
+	const auto slash = directory.find_last_of('/');
+	if (slash == std::string::npos) return false;
+	directory.resize(slash + 1);
+	const std::string donorDir = directory + "../Resources/Donor/";
+	const std::string donorPath = donorDir + "AppleIntelTGLGraphicsVADriver.orig";
+	const std::string tglvaPath = donorDir + "TGLVA";
+	const std::string pPath = donorDir + "P";
+	gBlobs[donorPath] = {donorPath, reinterpret_cast<const uint8_t *>(donorData), donorSize};
+	gBlobs[tglvaPath] = {tglvaPath, reinterpret_cast<const uint8_t *>(tglvaData), tglvaSize};
+	gBlobs[pPath] = {pPath, reinterpret_cast<const uint8_t *>(pData), pSize};
+	EmbeddedImage *donor = mapEmbeddedGraph(donorPath);
+	if (!donor) { logmsg("embedded donor map failed"); return false; }
+	for (EmbeddedImage *image : gImageOrder) populateExports(image);
+	for (EmbeddedImage *image : gImageOrder) {
+		const auto &info = image->dyldInfo;
+		if (!applyRebase(image) ||
+		    !applyBind(image, info.bind_off, info.bind_size, false, false) ||
+		    !applyBind(image, info.weak_bind_off, info.weak_bind_size, true, false) ||
+		    !applyBind(image, info.lazy_bind_off, info.lazy_bind_size, false, true)) {
+			logmsg("embedded relocation failed %s", image->path.c_str());
+			return false;
+		}
+		if (!setupTls(image)) { logmsg("embedded TLS setup failed %s", image->path.c_str()); return false; }
+	}
+	for (EmbeddedImage *image : gImageOrder) runInitializers(image);
+	driverCreate = reinterpret_cast<Create>(lookupEmbeddedExport(donor, "_AVD_CreateAVDAccelerator"));
+	driverDestroy = reinterpret_cast<Destroy>(lookupEmbeddedExport(donor, "_AVD_DestroyAVDAccelerator"));
+	driverBase = donor->base;
+	logmsg("embedded donor mapped base=%#lx donor=%zu tglva=%zu p=%zu unresolved=%zu create=%p destroy=%p",
+	       (unsigned long)driverBase, donorSize, tglvaSize, pSize, gUnresolved, (void *)driverCreate, (void *)driverDestroy);
 	return driverCreate && driverDestroy;
+}
+
+// Load the embedded stock TGL VA driver graph once.
+bool loadDriver() {
+	static std::once_flag once;
+	static bool ok = false;
+	std::call_once(once, [] { ok = loadEmbeddedDriver(); });
+	return ok;
 }
 
 constexpr size_t slots = 0x23, oldEntry = 0x428, newEntry = 0x438;

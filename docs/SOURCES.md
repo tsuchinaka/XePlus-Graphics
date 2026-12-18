@@ -189,7 +189,10 @@ The Tahoe VA bundle additionally ships the signed VP9 adapter
 `Contents/MacOS/AppleIntelTGLGraphicsVADriver` described in
 [`extras/va-compat/README.md`](../extras/va-compat/README.md). It preserves the
 original Tiger Lake VA driver and its `TGLVA`/`P` companions byte-identically
-under `Contents/Resources/Donor/`, keeps them for H.264/HEVC sessions, and routes
+under `Contents/Resources/Donor/` and embeds the same bytes in `__TEXT`
+sections (`__xe_donor`, `__xe_tglva`, `__xe_p`) so the adapter can map them
+without a sandboxed `mmap()` of additional bundle files; it keeps them for
+H.264/HEVC sessions, and routes
 VP9 sessions to a twin accelerator from Tahoe's system Ice Lake VA driver with
 Gen11-to-Gen12 HCP batch conversion. The adapter is signed with the XePlus
 Software Signing chain preserving identifier `com.apple.AppleIntelTGLGraphicsVADriver`;
