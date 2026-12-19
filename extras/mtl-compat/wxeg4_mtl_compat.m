@@ -185,6 +185,8 @@ static id (*orig_newRenderPSOSimple)(id, SEL, MTLRenderPipelineDescriptor *, NSE
 static id (*orig_newRenderPSO)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **) = NULL;
 static void (*orig_newRenderPSOSimpleAsync)(id, SEL, MTLRenderPipelineDescriptor *, id) = NULL;
 static void (*orig_newRenderPSOAsync)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id) = NULL;
+static void (*orig_setRenderPipelineState)(id, SEL, id) = NULL;
+static Class gWxeg4PendingPSOCls = Nil;
 static void (*orig_cmdBufDidComplete)(id, SEL, unsigned long long, unsigned long long, NSError *) = NULL;
 static id (*orig_newTexWithDesc)(id, SEL, MTLTextureDescriptor *) = NULL;
 static id (*orig_newTexWithDescIOSurface)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger) = NULL;
@@ -285,6 +287,180 @@ static void wxeg4PsoRecord(uint64_t startNs, uint64_t workStartNs, const char *k
                   waitNs / 1e6, workNs / 1e6);
         }
     }
+}
+
+// --- Asynchronous render pipeline compilation (sync API -> deferred proxy) ---
+// Clients such as Roblox create render pipeline states through the synchronous
+// newRenderPipelineStateWithDescriptor:error: path while streaming new
+// materials. On the legacy TGL driver each first-time pipeline build costs
+// 100-1200 ms in MTLCompilerService, stalling the render thread. Submit those
+// builds through Metal's async entry point and return a lightweight pending
+// pipeline object immediately; it resolves (waits) only when an encoder binds
+// it. Concurrency is bounded to the online CPU count so bursts compile in
+// parallel without flooding the compiler service.
+
+static int gWxeg4PsoAsync = -1;
+static unsigned gWxeg4PsoMaxInFlight = 4;
+static pthread_mutex_t gWxeg4PsoQueueLock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned gWxeg4PsoInFlight = 0;
+typedef struct Wxeg4PsoQueueNode {
+    id job;
+    struct Wxeg4PsoQueueNode *next;
+} Wxeg4PsoQueueNode;
+static Wxeg4PsoQueueNode *gWxeg4PsoQueueHead = NULL, *gWxeg4PsoQueueTail = NULL;
+
+static inline BOOL wxeg4PsoAsyncEnabled(void) {
+    int v = __atomic_load_n(&gWxeg4PsoAsync, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("WXEG4_PSO_ASYNC");
+        v = !(e && e[0] == '0' && e[1] == 0) && orig_newRenderPSOSimpleAsync != NULL;
+        __atomic_store_n(&gWxeg4PsoAsync, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+@class Wxeg4PendingRenderPSO;
+static void wxeg4PsoPump(void);
+
+@interface Wxeg4PendingRenderPSO : NSObject {
+@public
+    id<MTLDevice> _device;
+    MTLRenderPipelineDescriptor *_desc;
+    NSString *_label;
+    id _pso;
+    NSError *_error;
+    dispatch_semaphore_t _done;
+    uint64_t _startNs;
+    uint64_t _workStartNs;
+    int32_t _ready;
+    int32_t _retryDone;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)dev descriptor:(MTLRenderPipelineDescriptor *)desc;
+- (void)wxeg4CompleteWithPso:(id)pso error:(NSError *)err;
+- (id)wxeg4ResolveInternal;
+@end
+
+@implementation Wxeg4PendingRenderPSO
+- (instancetype)initWithDevice:(id<MTLDevice>)dev descriptor:(MTLRenderPipelineDescriptor *)desc {
+    self = [super init];
+    if (!self) return nil;
+    _device = [dev retain];
+    _desc = [desc retain];
+    _label = [[desc label] copy];
+    _done = dispatch_semaphore_create(0);
+    _startNs = wxeg4PsoNowNs();
+    _ready = 0;
+    _retryDone = 0;
+    return self;
+}
+- (void)dealloc {
+    [_device release];
+    [_desc release];
+    [_label release];
+    [_pso release];
+    [_error release];
+    if (_done) dispatch_release(_done);
+    [super dealloc];
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    @synchronized(self) {
+        [_label release];
+        _label = [label copy];
+        if (__atomic_load_n(&_ready, __ATOMIC_ACQUIRE) && _pso && !_error) [_pso setLabel:_label];
+    }
+}
+- (void)wxeg4CompleteWithPso:(id)pso error:(NSError *)err {
+    if (pso) _pso = [pso retain];
+    if (err) _error = [err retain];
+    __atomic_store_n(&_ready, 1, __ATOMIC_RELEASE);
+    dispatch_semaphore_signal(_done);
+}
+- (id)wxeg4ResolveInternal {
+    if (!__atomic_load_n(&_ready, __ATOMIC_ACQUIRE))
+        dispatch_semaphore_wait(_done, DISPATCH_TIME_FOREVER);
+    id res = _pso;
+    if (!res && !__atomic_load_n(&_retryDone, __ATOMIC_ACQUIRE)) {
+        @synchronized(self) {
+            if (!_pso && !_retryDone) {
+                NSError *rerr = nil;
+                _pso = [orig_newRenderPSOSimple(_device, @selector(newRenderPipelineStateWithDescriptor:error:), _desc, &rerr) retain];
+                if (!_pso) wxeg4LogError("newRenderPSOSimple-retry", rerr ?: _error, 0);
+            }
+            _retryDone = 1;
+            res = _pso;
+        }
+    }
+    return res;
+}
+- (BOOL)isKindOfClass:(Class)cls {
+    if ([super isKindOfClass:cls]) return YES;
+    id res = [self wxeg4ResolveInternal];
+    return res ? [res isKindOfClass:cls] : NO;
+}
+- (BOOL)respondsToSelector:(SEL)sel {
+    if ([super respondsToSelector:sel]) return YES;
+    id res = [self wxeg4ResolveInternal];
+    return res ? [res respondsToSelector:sel] : NO;
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if ([super conformsToProtocol:p]) return YES;
+    id res = [self wxeg4ResolveInternal];
+    return res ? [res conformsToProtocol:p] : NO;
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    return [self wxeg4ResolveInternal];
+}
+@end
+
+static void wxeg4StartRenderJob(Wxeg4PendingRenderPSO *job) {
+    job->_workStartNs = wxeg4PsoNowNs();
+    void (^handler)(id, NSError *) = [^(id<MTLRenderPipelineState> pso, NSError *err) {
+        [job wxeg4CompleteWithPso:pso error:err];
+        if (!pso || err) wxeg4LogError("newRenderPSOSimpleAsync", err, 0);
+        wxeg4PsoRecord(job->_startNs, job->_workStartNs, "render");
+        pthread_mutex_lock(&gWxeg4PsoQueueLock);
+        if (gWxeg4PsoInFlight > 0) gWxeg4PsoInFlight--;
+        pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+        wxeg4PsoPump();
+    } copy];
+    orig_newRenderPSOSimpleAsync(job->_device,
+                                 @selector(newRenderPipelineStateWithDescriptor:completionHandler:),
+                                 job->_desc, handler);
+    [handler release];
+}
+
+static void wxeg4PsoPump(void) {
+    for (;;) {
+        pthread_mutex_lock(&gWxeg4PsoQueueLock);
+        Wxeg4PsoQueueNode *node = gWxeg4PsoQueueHead;
+        if (!node || gWxeg4PsoInFlight >= gWxeg4PsoMaxInFlight) {
+            pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+            break;
+        }
+        gWxeg4PsoQueueHead = node->next;
+        if (!gWxeg4PsoQueueHead) gWxeg4PsoQueueTail = NULL;
+        gWxeg4PsoInFlight++;
+        pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+        id job = node->job;
+        free(node);
+        wxeg4StartRenderJob((Wxeg4PendingRenderPSO *)job);
+        [job release];
+    }
+}
+
+static void wxeg4_setRenderPipelineState(id self, SEL _cmd, id pso) {
+    if (pso && object_getClass(pso) == gWxeg4PendingPSOCls) {
+        Wxeg4PendingRenderPSO *pending = (Wxeg4PendingRenderPSO *)pso;
+        id resolved = [pending wxeg4ResolveInternal];
+        if (!resolved) {
+            wxeg4LogError("setRenderPipelineState-pending", pending->_error, 0);
+            return;
+        }
+        pso = resolved;
+    }
+    if (orig_setRenderPipelineState) orig_setRenderPipelineState(self, _cmd, pso);
 }
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -610,6 +786,28 @@ static id wxeg4_newRenderPSOSimple(
     if (!orig_newRenderPSOSimple) return nil;
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
+
+    // Non-blocking path: submit the build asynchronously and hand back a
+    // pending pipeline that resolves at first encoder bind or property use.
+    if (wxeg4PsoAsyncEnabled() && wxeg4OverlapCompile(orig_newRenderPSOSimpleAsync)) {
+        Wxeg4PendingRenderPSO *job = [[Wxeg4PendingRenderPSO alloc] initWithDevice:self descriptor:useDesc];
+        Wxeg4PsoQueueNode *node = job ? (Wxeg4PsoQueueNode *)malloc(sizeof(*node)) : NULL;
+        if (job && node) {
+            node->job = [job retain];
+            node->next = NULL;
+            pthread_mutex_lock(&gWxeg4PsoQueueLock);
+            if (gWxeg4PsoQueueTail) gWxeg4PsoQueueTail->next = node;
+            else gWxeg4PsoQueueHead = node;
+            gWxeg4PsoQueueTail = node;
+            pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+            if (copied) [useDesc release];
+            wxeg4PsoPump();
+            return job;
+        }
+        if (node) free(node);
+        if (job) [job release];
+    }
+
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
@@ -1036,6 +1234,8 @@ static void wxeg4_install_mtl_compat(void) {
     if (ncpu < 2) ncpu = 2;
     if (ncpu > 8) ncpu = 8;
     gWxeg4PsoGate = dispatch_semaphore_create(ncpu);
+    gWxeg4PsoMaxInFlight = (unsigned)ncpu;
+    gWxeg4PendingPSOCls = objc_getClass("Wxeg4PendingRenderPSO");
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
     gSelSetVertexBytes        = @selector(setVertexBytes:length:atIndex:);
@@ -1104,6 +1304,13 @@ static void wxeg4_install_mtl_compat(void) {
     // RetroArch MoltenVK 1.3.0 encodeMetalArgumentBuffer SIGSEGV and Minecraft
     // 26.3 2D descriptor corruption) while respecting explicit user overrides.
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
+
+    Class igEncCls = objc_getClass("MTLIGAccelRenderCommandEncoder");
+    if (igEncCls) {
+        orig_setRenderPipelineState = (void (*)(id, SEL, id))
+            swizzleIfMatching(igEncCls, @selector(setRenderPipelineState:), "v24@0:8@16",
+                              (IMP)wxeg4_setRenderPipelineState);
+    }
 
     Class encCls = objc_getClass("_MTLCommandEncoder");
     if (!encCls) return;

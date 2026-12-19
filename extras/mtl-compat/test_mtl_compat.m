@@ -203,6 +203,66 @@ int main(void) {
             printf("IOSurface texture cache + descriptor keying: PASS\n");
         }
 
+        // 7. Deferred/async render PSO: the synchronous creation entry point
+        // returns a pending proxy promptly; binding it resolves and renders.
+        {
+            NSError *err = nil;
+            NSString *asrc = [NSString stringWithFormat:
+                @"#include <metal_stdlib>\nusing namespace metal;\n// pso-async-%u\n"
+                 "vertex float4 vs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); return float4(p * 2.0 - 1.0, 0.0, 1.0); }\n"
+                 "fragment float4 fs() { return float4(0.2, 0.8, 0.2, 1.0); }\n",
+                arc4random()];
+            id<MTLLibrary> alib = [dev newLibraryWithSource:asrc options:nil error:&err];
+            if (!alib) { fprintf(stderr, "FAIL: async test library err=%s\n", err.localizedDescription.UTF8String); return 11; }
+            MTLRenderPipelineDescriptor *ard = [MTLRenderPipelineDescriptor new];
+            ard.label = @"wxeg4-async-pso-test";
+            ard.vertexFunction = [alib newFunctionWithName:@"vs"];
+            ard.fragmentFunction = [alib newFunctionWithName:@"fs"];
+            ard.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+            id<MTLRenderPipelineState> apso = [dev newRenderPipelineStateWithDescriptor:ard error:&err];
+            double create_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+            const char *cls = apso ? class_getName(object_getClass((id)apso)) : "nil";
+            if (!apso || create_ms >= 50.0 || strcmp(cls, "Wxeg4PendingRenderPSO") != 0) {
+                fprintf(stderr, "FAIL: async PSO create ms=%.2f class=%s err=%s\n",
+                        create_ms, cls, err ? err.localizedDescription.UTF8String : "(null)");
+                return 11;
+            }
+            if (![[apso label] isEqualToString:@"wxeg4-async-pso-test"]) {
+                fprintf(stderr, "FAIL: pending PSO label=%s\n", [[apso label] UTF8String]);
+                return 11;
+            }
+
+            MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+            rtd.usage = MTLTextureUsageRenderTarget;
+            rtd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> rt = [dev newTextureWithDescriptor:rtd];
+            MTLRenderPassDescriptor *arp = [MTLRenderPassDescriptor renderPassDescriptor];
+            arp.colorAttachments[0].texture = rt;
+            arp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            arp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            arp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+            id<MTLCommandBuffer> acb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> aenc = [acb renderCommandEncoderWithDescriptor:arp];
+            [aenc setRenderPipelineState:apso];
+            [aenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [aenc endEncoding];
+            [acb commit];
+            [acb waitUntilCompleted];
+            uint8_t px[4] = {0, 0, 0, 0};
+            if (acb.status != MTLCommandBufferStatusCompleted || acb.error || !rt) {
+                fprintf(stderr, "FAIL: async PSO render cb err=%s\n",
+                        acb.error ? acb.error.localizedDescription.UTF8String : "(null)");
+                return 11;
+            }
+            [rt getBytes:px bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            if (!(px[1] > 150 && px[0] < 100 && px[2] < 100)) {
+                fprintf(stderr, "FAIL: async PSO pixel rgba=%u,%u,%u,%u\n", px[0], px[1], px[2], px[3]);
+                return 11;
+            }
+            printf("Async deferred render PSO create=%.2f ms class=%s bind+pixel: PASS\n", create_ms, cls);
+        }
+
         printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
     }
     return 0;
