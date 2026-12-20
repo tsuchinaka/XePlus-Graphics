@@ -345,8 +345,15 @@ static void wxeg4PsoPump(void);
     self = [super init];
     if (!self) return nil;
     _device = [dev retain];
-    _desc = [desc retain];
-    _label = [[desc label] copy];
+    // Copy descriptor so callers may safely mutate/reuse it right after returning.
+    _desc = [desc copy];
+    if (!_desc) {
+        [_device release];
+        _device = nil;
+        [self release];
+        return nil;
+    }
+    _label = [[_desc label] copy];
     _done = dispatch_semaphore_create(0);
     _startNs = wxeg4PsoNowNs();
     _ready = 0;
@@ -363,7 +370,11 @@ static void wxeg4PsoPump(void);
     [super dealloc];
 }
 - (id<MTLDevice>)device { return _device; }
-- (NSString *)label { return _label; }
+- (NSString *)label {
+    @synchronized(self) {
+        return [[_label copy] autorelease];
+    }
+}
 - (void)setLabel:(NSString *)label {
     @synchronized(self) {
         [_label release];
@@ -372,9 +383,12 @@ static void wxeg4PsoPump(void);
     }
 }
 - (void)wxeg4CompleteWithPso:(id)pso error:(NSError *)err {
-    if (pso) _pso = [pso retain];
-    if (err) _error = [err retain];
-    __atomic_store_n(&_ready, 1, __ATOMIC_RELEASE);
+    @synchronized(self) {
+        if (pso) _pso = [pso retain];
+        if (err) _error = [err retain];
+        if (_pso && !_error && _label) [_pso setLabel:_label];
+        __atomic_store_n(&_ready, 1, __ATOMIC_RELEASE);
+    }
     dispatch_semaphore_signal(_done);
 }
 - (id)wxeg4ResolveInternal {
@@ -417,9 +431,9 @@ static void wxeg4PsoPump(void);
 static void wxeg4StartRenderJob(Wxeg4PendingRenderPSO *job) {
     job->_workStartNs = wxeg4PsoNowNs();
     void (^handler)(id, NSError *) = [^(id<MTLRenderPipelineState> pso, NSError *err) {
-        [job wxeg4CompleteWithPso:pso error:err];
         if (!pso || err) wxeg4LogError("newRenderPSOSimpleAsync", err, 0);
         wxeg4PsoRecord(job->_startNs, job->_workStartNs, "render");
+        [job wxeg4CompleteWithPso:pso error:err];
         pthread_mutex_lock(&gWxeg4PsoQueueLock);
         if (gWxeg4PsoInFlight > 0) gWxeg4PsoInFlight--;
         pthread_mutex_unlock(&gWxeg4PsoQueueLock);
@@ -544,7 +558,9 @@ static NSString *resolveIntelDeviceName(id dev) {
     uint64_t regID = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, @selector(registryID));
     if (regID != 0) {
         CFMutableDictionaryRef match = IORegistryEntryIDMatching(regID);
-        io_service_t svc = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : IO_OBJECT_NULL;
+        mach_port_t mainPort = MACH_PORT_NULL;
+        if (@available(macOS 12.0, *)) mainPort = kIOMainPortDefault;
+        io_service_t svc = match ? IOServiceGetMatchingService(mainPort, match) : IO_OBJECT_NULL;
         if (svc != IO_OBJECT_NULL) {
             CFTypeRef modelProp = IORegistryEntrySearchCFProperty(
                 svc, kIOServicePlane, CFSTR("model"), kCFAllocatorDefault,
@@ -988,6 +1004,14 @@ static BOOL wxeg4MakeTexKey(id device, MTLTextureDescriptor *desc, IOSurfaceRef 
     if (!device || !desc || !surf) return NO;
     const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
     if (!sid || plane > UINT32_MAX) return NO;
+    static BOOL hasCompressionType = NO, hasSwizzle = NO, hasSparsePageSize = NO;
+    static dispatch_once_t descOnce;
+    dispatch_once(&descOnce, ^{
+        Class cls = [MTLTextureDescriptor class];
+        hasCompressionType = [cls instancesRespondToSelector:@selector(compressionType)];
+        hasSwizzle = [cls instancesRespondToSelector:@selector(swizzle)];
+        hasSparsePageSize = [cls instancesRespondToSelector:@selector(placementSparsePageSize)];
+    });
     memset(k, 0, sizeof(*k));
     k->device = (uintptr_t)device;
     k->surfaceID = sid;
@@ -1004,13 +1028,13 @@ static BOOL wxeg4MakeTexKey(id device, MTLTextureDescriptor *desc, IOSurfaceRef 
     k->hazardTrackingMode = (uint32_t)desc.hazardTrackingMode;
     k->resourceOptions = (uint64_t)desc.resourceOptions;
     k->allowGPUOptimizedContents = desc.allowGPUOptimizedContents ? 1U : 0U;
-    if ([desc respondsToSelector:@selector(compressionType)])
+    if (hasCompressionType)
         k->compressionType = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, @selector(compressionType));
-    if ([desc respondsToSelector:@selector(swizzle)]) {
+    if (hasSwizzle) {
         MTLTextureSwizzleChannels s = ((MTLTextureSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, @selector(swizzle));
         memcpy(&k->swizzle, &s, sizeof(s));
     }
-    if ([desc respondsToSelector:@selector(placementSparsePageSize)])
+    if (hasSparsePageSize)
         k->sparsePageSize = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, @selector(placementSparsePageSize));
     return YES;
 }
@@ -1022,7 +1046,8 @@ static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor 
     if (cacheable) {
         pthread_mutex_lock(&gWxeg4TexCacheLock);
         for (unsigned i = 0; i < gWxeg4TexCacheCount; i++) {
-            if (memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) {
+            if (gWxeg4TexCache[i].key.surfaceID == key.surfaceID &&
+                memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) {
                 Wxeg4TexCacheEntry *e = &gWxeg4TexCache[i];
                 e->lastUse = ++gWxeg4TexCacheClock;
                 id hit = [e->texture retain];

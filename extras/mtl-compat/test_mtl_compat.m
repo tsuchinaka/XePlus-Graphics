@@ -232,6 +232,13 @@ int main(void) {
                 fprintf(stderr, "FAIL: pending PSO label=%s\n", [[apso label] UTF8String]);
                 return 11;
             }
+            // Mutate/reuse the descriptor immediately after async submission and
+            // rename the pending PSO; neither should affect the compiled pipeline
+            // and the updated label must propagate when resolved.
+            ard.label = @"mutated-after-submit";
+            ard.fragmentFunction = nil;
+            ard.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            [(id)apso setLabel:@"wxeg4-async-pso-renamed"];
 
             MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
             rtd.usage = MTLTextureUsageRenderTarget;
@@ -255,12 +262,69 @@ int main(void) {
                         acb.error ? acb.error.localizedDescription.UTF8String : "(null)");
                 return 11;
             }
+            if (![[apso label] isEqualToString:@"wxeg4-async-pso-renamed"]) {
+                fprintf(stderr, "FAIL: resolved PSO label=%s\n", [[apso label] UTF8String]);
+                return 11;
+            }
             [rt getBytes:px bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
             if (!(px[1] > 150 && px[0] < 100 && px[2] < 100)) {
                 fprintf(stderr, "FAIL: async PSO pixel rgba=%u,%u,%u,%u\n", px[0], px[1], px[2], px[3]);
                 return 11;
             }
-            printf("Async deferred render PSO create=%.2f ms class=%s bind+pixel: PASS\n", create_ms, cls);
+            printf("Async deferred render PSO create=%.2f ms class=%s bind+mutate+label+pixel: PASS\n", create_ms, cls);
+
+            // Burst > ncpu so jobs sit queued while descriptors are mutated/reused.
+            enum { kBurst = 6 };
+            id<MTLRenderPipelineState> burstPsos[kBurst];
+            NSString *burstSrc = [NSString stringWithFormat:
+                @"#include <metal_stdlib>\nusing namespace metal;\n// pso-burst-%u\n"
+                 "vertex float4 bvs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); return float4(p * 2.0 - 1.0, 0.0, 1.0); }\n"
+                 "fragment float4 bfs() { return float4(0.1, 0.2, 0.9, 1.0); }\n",
+                arc4random()];
+            id<MTLLibrary> blib = [dev newLibraryWithSource:burstSrc options:nil error:&err];
+            if (!blib) { fprintf(stderr, "FAIL: burst library err=%s\n", err.localizedDescription.UTF8String); return 11; }
+            for (int i = 0; i < kBurst; i++) {
+                MTLRenderPipelineDescriptor *bd = [MTLRenderPipelineDescriptor new];
+                bd.label = [NSString stringWithFormat:@"wxeg4-burst-%d", i];
+                bd.vertexFunction = [blib newFunctionWithName:@"bvs"];
+                bd.fragmentFunction = [blib newFunctionWithName:@"bfs"];
+                bd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                bd.colorAttachments[0].blendingEnabled = (i & 1) ? YES : NO;
+                bd.alphaToCoverageEnabled = (i >= 3) ? YES : NO;
+                burstPsos[i] = [dev newRenderPipelineStateWithDescriptor:bd error:&err];
+                if (!burstPsos[i]) { fprintf(stderr, "FAIL: burst PSO %d nil\n", i); return 11; }
+                // Mutate immediately before queued builds start.
+                bd.label = @"corrupted";
+                bd.fragmentFunction = nil;
+                bd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                [(id)burstPsos[i] setLabel:[NSString stringWithFormat:@"wxeg4-burst-ok-%d", i]];
+            }
+            for (int i = 0; i < kBurst; i++) {
+                id<MTLCommandBuffer> bcb = [q commandBuffer];
+                id<MTLRenderCommandEncoder> benc = [bcb renderCommandEncoderWithDescriptor:arp];
+                [benc setRenderPipelineState:burstPsos[i]];
+                [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [benc endEncoding];
+                [bcb commit];
+                [bcb waitUntilCompleted];
+                if (bcb.status != MTLCommandBufferStatusCompleted || bcb.error) {
+                    fprintf(stderr, "FAIL: burst render %d err=%s\n", i,
+                            bcb.error ? bcb.error.localizedDescription.UTF8String : "(null)");
+                    return 11;
+                }
+                NSString *want = [NSString stringWithFormat:@"wxeg4-burst-ok-%d", i];
+                if (![[burstPsos[i] label] isEqualToString:want]) {
+                    fprintf(stderr, "FAIL: burst label %d got=%s\n", i, [[burstPsos[i] label] UTF8String]);
+                    return 11;
+                }
+            }
+            uint8_t bpx[4] = {0, 0, 0, 0};
+            [rt getBytes:bpx bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            if (!(bpx[2] > 180 && bpx[0] < 80)) {
+                fprintf(stderr, "FAIL: burst pixel rgba=%u,%u,%u,%u\n", bpx[0], bpx[1], bpx[2], bpx[3]);
+                return 11;
+            }
+            printf("Async burst (6 queued) mutate+label+pixel: PASS\n");
         }
 
         printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");

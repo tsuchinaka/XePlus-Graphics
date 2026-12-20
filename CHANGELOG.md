@@ -7,6 +7,11 @@
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: defer synchronous render PSO creation asynchronously. `newRenderPipelineStateWithDescriptor:error:` now returns a `Wxeg4PendingRenderPSO` immediately, queues builds bounded to the online CPU count through Metal's async entry point, and resolves on first `setRenderPipelineState:` bind (swizzled) or property access with synchronous retry on failure; `device`/`label`/`setLabel:` work while pending. Reflection/options render PSOs, compute PSOs and libraries remain synchronous. Set `WXEG4_PSO_ASYNC=0` to restore synchronous creation.
 - `extras/mtl-compat/test_mtl_compat.m`: add deferred render-PSO create/bind/render+pixel check; `extras/mtl-compat/README.md` documents the async path and its limits.
 
+### Fixed
+
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: copy `MTLRenderPipelineDescriptor` when queuing deferred async render PSOs (preventing wrong/corrupted pipelines or crashes when callers reuse/mutate descriptors immediately after returning, reproduced on a 6-PSO burst), synchronize `label`/`setLabel:` and propagate pending labels on completion, record PSO timings before waking waiters, guard `kIOMainPortDefault` with `@available(macOS 12.0, *)` for macOS 11 compatibility, and cache `MTLTextureDescriptor` selector checks plus pre-filter by `surfaceID` in the IOSurface texture cache.
+- `extras/mtl-compat/test_mtl_compat.m`: cover immediate descriptor mutation, pending `setLabel:` propagation, and a 6-PSO queued burst exceeding online CPU concurrency.
+
 ## 0.0.4
 
 Use with XePlus 0.0.4.
