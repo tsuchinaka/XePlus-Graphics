@@ -325,6 +325,42 @@ int main(void) {
                 return 11;
             }
             printf("Async burst (6 queued) mutate+label+pixel: PASS\n");
+
+            // Also verify options:0 reflection:NULL overload defers asynchronously.
+            MTLRenderPipelineDescriptor *od = [MTLRenderPipelineDescriptor new];
+            od.label = @"wxeg4-async-opts-test";
+            od.vertexFunction = [blib newFunctionWithName:@"bvs"];
+            od.fragmentFunction = [blib newFunctionWithName:@"bfs"];
+            od.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            id<MTLRenderPipelineState> opso =
+                [dev newRenderPipelineStateWithDescriptor:od options:MTLPipelineOptionNone reflection:nil error:&err];
+            const char *ocls = opso ? class_getName(object_getClass((id)opso)) : "nil";
+            if (!opso || strcmp(ocls, "Wxeg4PendingRenderPSO") != 0) {
+                fprintf(stderr, "FAIL: options:0 reflection:nil PSO class=%s err=%s\n",
+                        ocls, err ? err.localizedDescription.UTF8String : "(null)");
+                return 11;
+            }
+            od.fragmentFunction = nil;
+            od.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            id<MTLCommandBuffer> ocb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> oenc = [ocb renderCommandEncoderWithDescriptor:arp];
+            [oenc setRenderPipelineState:opso];
+            [oenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [oenc endEncoding];
+            [ocb commit];
+            [ocb waitUntilCompleted];
+            if (ocb.status != MTLCommandBufferStatusCompleted || ocb.error) {
+                fprintf(stderr, "FAIL: options:0 render err=%s\n",
+                        ocb.error ? ocb.error.localizedDescription.UTF8String : "(null)");
+                return 11;
+            }
+            uint8_t opx[4] = {0, 0, 0, 0};
+            [rt getBytes:opx bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            if (!(opx[2] > 180 && opx[0] < 80)) {
+                fprintf(stderr, "FAIL: options:0 pixel rgba=%u,%u,%u,%u\n", opx[0], opx[1], opx[2], opx[3]);
+                return 11;
+            }
+            printf("Async options:0 reflection:nil mutate+pixel: PASS\n");
         }
 
         printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");

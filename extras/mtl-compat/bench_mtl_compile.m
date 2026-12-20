@@ -154,6 +154,18 @@ int main(int argc, char **argv) {
         if (nThreads > nPso) nThreads = nPso;
         if (!tag) tag = [NSString stringWithFormat:@"t%u_%llu", (unsigned)getpid(),
                          (unsigned long long)(wxbench_now_ms() * 1000.0)];
+        // Sanitize non-identifier characters (e.g., '-') so Metal function names stay valid.
+        {
+            NSMutableString *clean = [NSMutableString stringWithCapacity:tag.length + 1];
+            for (NSUInteger i = 0; i < tag.length; i++) {
+                unichar c = [tag characterAtIndex:i];
+                BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_';
+                if (i == 0 && (c >= '0' && c <= '9')) [clean appendString:@"_"];
+                [clean appendFormat:@"%c", ok ? (char)c : '_'];
+            }
+            tag = clean.length ? clean : @"t";
+        }
 
         double tStart = wxbench_now_ms();
         double t0 = wxbench_now_ms();
@@ -251,8 +263,8 @@ int main(int argc, char **argv) {
         for (int i = 0; i < nPso; i++) computeBatchFailed += computeFailed[i];
         if (computeBatchFailed) return 3;
 
-        // 7. Render PSOs (first compile + remaining unique).
-        double renderLibraryMs = 0, renderFirstMs = 0;
+        // 7. Render PSOs (first compile + remaining unique + resolve wait for deferred proxy).
+        double renderLibraryMs = 0, renderFirstMs = 0, renderResolveMs = 0;
         double *renderUnique = nRender > 1 ? calloc((size_t)(nRender - 1), sizeof(double)) : NULL;
         if (nRender > 0) {
             NSString *rsrc = wxbench_render_source(tag, nRender);
@@ -272,6 +284,14 @@ int main(int argc, char **argv) {
                 if (!more) return 4;
                 [keepAlive addObject:more];
             }
+            // Trigger real compilation completion if the shim returned a deferred proxy.
+            t = wxbench_now_ms();
+            for (id obj in keepAlive) {
+                if ([obj conformsToProtocol:@protocol(MTLRenderPipelineState)]) {
+                    (void)[(id<MTLRenderPipelineState>)obj supportIndirectCommandBuffers];
+                }
+            }
+            renderResolveMs = wxbench_now_ms() - t;
         }
 
         double totalMs = wxbench_now_ms() - tStart;
@@ -288,7 +308,7 @@ int main(int argc, char **argv) {
             printf("\"render_library_ms\":%.3f,\"render_pso_first_ms\":%.3f,",
                    renderLibraryMs, renderFirstMs);
             wxbench_print_json_double_array("render_pso_ms", renderUnique, nRender > 1 ? nRender - 1 : 0, YES);
-            printf("\"total_ms\":%.3f}\n", totalMs);
+            printf("\"render_pso_resolve_ms\":%.3f,\"total_ms\":%.3f}\n", renderResolveMs, totalMs);
         } else {
             printf("bench_mtl_compile device=\"%s\" tag=%s threads=%d\n",
                    dev.name.UTF8String, tag.UTF8String, nThreads);
@@ -316,6 +336,7 @@ int main(int argc, char **argv) {
                     snprintf(key, sizeof(key), "render_pso[%d]", i);
                     wxbench_print_ms_double(key, renderUnique[i - 1]);
                 }
+                wxbench_print_ms_double("render_pso_resolve", renderResolveMs);
             }
             wxbench_print_ms_double("total", totalMs);
         }

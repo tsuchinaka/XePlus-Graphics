@@ -20,6 +20,7 @@
 #import <string.h>
 #import <unistd.h>
 #import <pthread.h>
+#import <sys/sysctl.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -312,8 +313,11 @@ static Wxeg4PsoQueueNode *gWxeg4PsoQueueHead = NULL, *gWxeg4PsoQueueTail = NULL;
 static inline BOOL wxeg4PsoAsyncEnabled(void) {
     int v = __atomic_load_n(&gWxeg4PsoAsync, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
+        const char *mode = getenv("WXEG4_PSO_ASYNC_MODE");
         const char *e = getenv("WXEG4_PSO_ASYNC");
-        v = !(e && e[0] == '0' && e[1] == 0) && orig_newRenderPSOSimpleAsync != NULL;
+        BOOL off = (e && e[0] == '0' && e[1] == 0) ||
+                   (mode && strcmp(mode, "sync") == 0);
+        v = !off && orig_newRenderPSOSimpleAsync != NULL;
         __atomic_store_n(&gWxeg4PsoAsync, v, __ATOMIC_RELAXED);
     }
     return v != 0;
@@ -797,6 +801,27 @@ static inline MTLRenderPipelineDescriptor *sanitizeRenderDesc(
     return copy;
 }
 
+static id wxeg4EnqueueAsyncRenderPSO(id dev, MTLRenderPipelineDescriptor *useDesc, BOOL *didCopyDesc) {
+    if (!wxeg4PsoAsyncEnabled() || !wxeg4OverlapCompile(orig_newRenderPSOSimpleAsync)) return nil;
+    Wxeg4PendingRenderPSO *job = [[Wxeg4PendingRenderPSO alloc] initWithDevice:dev descriptor:useDesc];
+    Wxeg4PsoQueueNode *node = job ? (Wxeg4PsoQueueNode *)malloc(sizeof(*node)) : NULL;
+    if (job && node) {
+        node->job = [job retain];
+        node->next = NULL;
+        pthread_mutex_lock(&gWxeg4PsoQueueLock);
+        if (gWxeg4PsoQueueTail) gWxeg4PsoQueueTail->next = node;
+        else gWxeg4PsoQueueHead = node;
+        gWxeg4PsoQueueTail = node;
+        pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+        if (*didCopyDesc) { [useDesc release]; *didCopyDesc = NO; }
+        wxeg4PsoPump();
+        return job;
+    }
+    if (node) free(node);
+    if (job) [job release];
+    return nil;
+}
+
 static id wxeg4_newRenderPSOSimple(
     id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, NSError **err) {
     if (!orig_newRenderPSOSimple) return nil;
@@ -805,24 +830,8 @@ static id wxeg4_newRenderPSOSimple(
 
     // Non-blocking path: submit the build asynchronously and hand back a
     // pending pipeline that resolves at first encoder bind or property use.
-    if (wxeg4PsoAsyncEnabled() && wxeg4OverlapCompile(orig_newRenderPSOSimpleAsync)) {
-        Wxeg4PendingRenderPSO *job = [[Wxeg4PendingRenderPSO alloc] initWithDevice:self descriptor:useDesc];
-        Wxeg4PsoQueueNode *node = job ? (Wxeg4PsoQueueNode *)malloc(sizeof(*node)) : NULL;
-        if (job && node) {
-            node->job = [job retain];
-            node->next = NULL;
-            pthread_mutex_lock(&gWxeg4PsoQueueLock);
-            if (gWxeg4PsoQueueTail) gWxeg4PsoQueueTail->next = node;
-            else gWxeg4PsoQueueHead = node;
-            gWxeg4PsoQueueTail = node;
-            pthread_mutex_unlock(&gWxeg4PsoQueueLock);
-            if (copied) [useDesc release];
-            wxeg4PsoPump();
-            return job;
-        }
-        if (node) free(node);
-        if (job) [job release];
-    }
+    id pending = wxeg4EnqueueAsyncRenderPSO(self, useDesc, &copied);
+    if (pending) return pending;
 
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
@@ -860,6 +869,12 @@ static id wxeg4_newRenderPSO(
     BOOL copied = NO;
     MTLRenderPipelineDescriptor *useDesc = sanitizeRenderDesc(self, desc, &copied);
     MTLPipelineOption useOpts = sanitizePipelineOptions(self, opts);
+    // When callers request neither options nor reflection, defer via the same
+    // safe descriptor-copied async proxy as the simple overload.
+    if (useOpts == MTLPipelineOptionNone && refl == NULL) {
+        id pending = wxeg4EnqueueAsyncRenderPSO(self, useDesc, &copied);
+        if (pending) return pending;
+    }
     NSError *localErr = nil;
     uint64_t startNs = wxeg4PsoNowNs();
     wxeg4PsoGateWait();
@@ -965,6 +980,8 @@ static inline BOOL wxeg4ShouldLogIOSurf(void) {
 // wrapper per (device, IOSurface, plane, descriptor) so recycled surfaces
 // reuse one texture. Set WXEG4_TEX_CACHE=0 to disable.
 enum { kWxeg4TexCacheCap = 16 };
+static const size_t kWxeg4TexCacheMaxEntryBytes = 32ULL * 1024ULL * 1024ULL;
+static const size_t kWxeg4TexCacheMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
 typedef struct {
     uintptr_t device;
     uint32_t surfaceID;
@@ -981,13 +998,56 @@ typedef struct {
     Wxeg4TexKey key;
     id texture;
     IOSurfaceRef surface;
+    size_t allocBytes;
     uint64_t lastUse;
 } Wxeg4TexCacheEntry;
 static Wxeg4TexCacheEntry gWxeg4TexCache[kWxeg4TexCacheCap];
 static unsigned gWxeg4TexCacheCount;
+static size_t gWxeg4TexCacheTotalBytes;
 static uint64_t gWxeg4TexCacheClock;
+static uint64_t gWxeg4TexCacheHits;
+static uint64_t gWxeg4TexCacheMisses;
+static uint64_t gWxeg4TexCacheEvictions;
+static uint64_t gWxeg4TexCacheSkippedBytes;
 static pthread_mutex_t gWxeg4TexCacheLock = PTHREAD_MUTEX_INITIALIZER;
 static int gWxeg4TexCacheEnabled = -1;
+static int gWxeg4TexCacheStats = -1;
+
+static inline BOOL wxeg4TexCacheStatsEnabled(void) {
+    int v = __atomic_load_n(&gWxeg4TexCacheStats, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("WXEG4_TEX_CACHE_STATS");
+        v = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
+        __atomic_store_n(&gWxeg4TexCacheStats, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+static inline void wxeg4TexCacheMaybeLogStats(void) {
+    if (!wxeg4TexCacheStatsEnabled()) return;
+    uint64_t h = __atomic_load_n(&gWxeg4TexCacheHits, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&gWxeg4TexCacheMisses, __ATOMIC_RELAXED);
+    if (((h + m) & 1023ULL) == 0 && (h + m) > 0) {
+        NSLog(@"[wxeg4-tex-stats] proc=%s hits=%llu misses=%llu evictions=%llu skipped=%llu entries=%u bytes=%zu",
+              getprogname() ? getprogname() : "?",
+              (unsigned long long)h, (unsigned long long)m,
+              (unsigned long long)__atomic_load_n(&gWxeg4TexCacheEvictions, __ATOMIC_RELAXED),
+              (unsigned long long)__atomic_load_n(&gWxeg4TexCacheSkippedBytes, __ATOMIC_RELAXED),
+              gWxeg4TexCacheCount, gWxeg4TexCacheTotalBytes);
+    }
+}
+
+static void wxeg4TexCacheEvictEntryLocked(unsigned idx) {
+    Wxeg4TexCacheEntry *e = &gWxeg4TexCache[idx];
+    if (gWxeg4TexCacheTotalBytes >= e->allocBytes) gWxeg4TexCacheTotalBytes -= e->allocBytes;
+    else gWxeg4TexCacheTotalBytes = 0;
+    if (e->texture) { [e->texture release]; e->texture = nil; }
+    if (e->surface) { CFRelease(e->surface); e->surface = NULL; }
+    e->allocBytes = 0;
+    e->lastUse = 0;
+    memset(&e->key, 0, sizeof(e->key));
+    __atomic_add_fetch(&gWxeg4TexCacheEvictions, 1, __ATOMIC_RELAXED);
+}
 
 static inline BOOL wxeg4TexCacheEnabled(void) {
     int v = __atomic_load_n(&gWxeg4TexCacheEnabled, __ATOMIC_RELAXED);
@@ -1052,11 +1112,15 @@ static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor 
                 e->lastUse = ++gWxeg4TexCacheClock;
                 id hit = [e->texture retain];
                 pthread_mutex_unlock(&gWxeg4TexCacheLock);
+                __atomic_add_fetch(&gWxeg4TexCacheHits, 1, __ATOMIC_RELAXED);
+                wxeg4TexCacheMaybeLogStats();
                 if (wxeg4ShouldLogIOSurf()) wxeg4LogTexture("newTexIOSurface", desc, surf, plane, hit, NO);
                 return hit;
             }
         }
         pthread_mutex_unlock(&gWxeg4TexCacheLock);
+        __atomic_add_fetch(&gWxeg4TexCacheMisses, 1, __ATOMIC_RELAXED);
+        wxeg4TexCacheMaybeLogStats();
     }
     id res = orig_newTexWithDescIOSurface(self, _cmd, desc, surf, plane);
     if (!res) {
@@ -1064,28 +1128,47 @@ static id wxeg4_newTexWithDescIOSurface(id self, SEL _cmd, MTLTextureDescriptor 
         return nil;
     }
     if (cacheable) {
-        pthread_mutex_lock(&gWxeg4TexCacheLock);
-        unsigned idx = UINT32_MAX;
-        for (unsigned i = 0; i < gWxeg4TexCacheCount; i++) {
-            if (memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) { idx = i; break; }
-        }
-        if (idx == UINT32_MAX) {
-            if (gWxeg4TexCacheCount < kWxeg4TexCacheCap) {
-                idx = gWxeg4TexCacheCount++;
-            } else {
-                idx = 0;
-                for (unsigned i = 1; i < gWxeg4TexCacheCount; i++)
-                    if (gWxeg4TexCache[i].lastUse < gWxeg4TexCache[idx].lastUse) idx = i;
+        const size_t allocBytes = IOSurfaceGetAllocSize(surf);
+        if (allocBytes > kWxeg4TexCacheMaxEntryBytes) {
+            __atomic_add_fetch(&gWxeg4TexCacheSkippedBytes, 1, __ATOMIC_RELAXED);
+        } else {
+            pthread_mutex_lock(&gWxeg4TexCacheLock);
+            unsigned idx = UINT32_MAX;
+            for (unsigned i = 0; i < gWxeg4TexCacheCount; i++) {
+                if (gWxeg4TexCache[i].key.surfaceID == key.surfaceID &&
+                    memcmp(&gWxeg4TexCache[i].key, &key, sizeof(key)) == 0) { idx = i; break; }
             }
-            if (gWxeg4TexCache[idx].texture) { [gWxeg4TexCache[idx].texture release]; gWxeg4TexCache[idx].texture = nil; }
-            if (gWxeg4TexCache[idx].surface) { CFRelease(gWxeg4TexCache[idx].surface); gWxeg4TexCache[idx].surface = NULL; }
-            gWxeg4TexCache[idx].key = key;
-            gWxeg4TexCache[idx].texture = [res retain];
-            gWxeg4TexCache[idx].surface = surf;
-            CFRetain(surf);
-            gWxeg4TexCache[idx].lastUse = ++gWxeg4TexCacheClock;
+            if (idx == UINT32_MAX) {
+                // Evict LRU entries while adding this surface would exceed the byte budget.
+                while (gWxeg4TexCacheTotalBytes + allocBytes > kWxeg4TexCacheMaxTotalBytes &&
+                       gWxeg4TexCacheCount > 0) {
+                    unsigned lru = 0;
+                    for (unsigned i = 1; i < gWxeg4TexCacheCount; i++)
+                        if (gWxeg4TexCache[i].lastUse < gWxeg4TexCache[lru].lastUse) lru = i;
+                    wxeg4TexCacheEvictEntryLocked(lru);
+                    if (lru != gWxeg4TexCacheCount - 1)
+                        gWxeg4TexCache[lru] = gWxeg4TexCache[gWxeg4TexCacheCount - 1];
+                    memset(&gWxeg4TexCache[gWxeg4TexCacheCount - 1], 0, sizeof(Wxeg4TexCacheEntry));
+                    gWxeg4TexCacheCount--;
+                }
+                if (gWxeg4TexCacheCount < kWxeg4TexCacheCap) {
+                    idx = gWxeg4TexCacheCount++;
+                } else {
+                    idx = 0;
+                    for (unsigned i = 1; i < gWxeg4TexCacheCount; i++)
+                        if (gWxeg4TexCache[i].lastUse < gWxeg4TexCache[idx].lastUse) idx = i;
+                    wxeg4TexCacheEvictEntryLocked(idx);
+                }
+                gWxeg4TexCache[idx].key = key;
+                gWxeg4TexCache[idx].texture = [res retain];
+                gWxeg4TexCache[idx].surface = surf;
+                CFRetain(surf);
+                gWxeg4TexCache[idx].allocBytes = allocBytes;
+                gWxeg4TexCache[idx].lastUse = ++gWxeg4TexCacheClock;
+                gWxeg4TexCacheTotalBytes += allocBytes;
+            }
+            pthread_mutex_unlock(&gWxeg4TexCacheLock);
         }
-        pthread_mutex_unlock(&gWxeg4TexCacheLock);
     }
     if (wxeg4ShouldLogIOSurf()) wxeg4LogTexture("newTexIOSurface", desc, surf, plane, res, NO);
     return res;
@@ -1252,14 +1335,30 @@ static IMP swizzleIfMatching(Class cls, SEL sel, const char *expectedEncoding, I
     return method_setImplementation(m, replacement);
 }
 
+static unsigned wxeg4ChooseCompileConcurrency(void) {
+    const char *env = getenv("WXEG4_PSO_THREADS");
+    if (env && env[0]) {
+        long v = strtol(env, NULL, 10);
+        if (v >= 1 && v <= 8) return (unsigned)v;
+    }
+    // Prefer physical core count: on 2C/4T Tiger Lake-U, 2 threads match 4-thread
+    // batch throughput while halving per-PSO compile latency.
+    int phys = 0;
+    size_t sz = sizeof(phys);
+    long ncpu = (sysctlbyname("hw.physicalcpu", &phys, &sz, NULL, 0) == 0 && phys > 0)
+        ? (long)phys
+        : sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 2) ncpu = 2;
+    if (ncpu > 8) ncpu = 8;
+    return (unsigned)ncpu;
+}
+
 __attribute__((constructor))
 static void wxeg4_install_mtl_compat(void) {
     mach_timebase_info(&gWxeg4Timebase);
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 2) ncpu = 2;
-    if (ncpu > 8) ncpu = 8;
-    gWxeg4PsoGate = dispatch_semaphore_create(ncpu);
-    gWxeg4PsoMaxInFlight = (unsigned)ncpu;
+    unsigned conc = wxeg4ChooseCompileConcurrency();
+    gWxeg4PsoGate = dispatch_semaphore_create((long)conc);
+    gWxeg4PsoMaxInFlight = conc;
     gWxeg4PendingPSOCls = objc_getClass("Wxeg4PendingRenderPSO");
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
