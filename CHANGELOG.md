@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `extras/mtl-compat/wxeg4_mtl_compat.m`: dispatch queued async render PSO submissions onto a `QOS_CLASS_UTILITY` concurrent queue so descriptor serialization and XPC handoff stay off the render/UI thread.
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: dispatch queued async render PSO submissions onto a `QOS_CLASS_USER_INITIATED` concurrent queue (avoiding `QOS_CLASS_UTILITY` starvation and XPC QoS downgrades under load), unify async render and compute/sync-render concurrency under one `hw.physicalcpu` in-flight budget, and promote/start still-queued pending PSOs immediately on a waiter's thread when needed.
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: add opt-in `WXEG4_PSO_ASYNC_MODE=skip` (non-blocking at `setRenderPipelineState:`; skips draws using not-yet-compiled PSOs until ready, with draw wrappers installed only in `skip` mode).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: add per-encoder `setRenderPipelineState:` deduplication (16-slot locked table cleared on `endEncoding`; disable with `WXEG4_STATE_DEDUP=0`).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: defer synchronous render PSO creation asynchronously. `newRenderPipelineStateWithDescriptor:error:` and `newRenderPipelineStateWithDescriptor:options:reflection:error:` (when `options == 0 && reflection == nil`) now return a `Wxeg4PendingRenderPSO` immediately, queue builds bounded to `hw.physicalcpu` (override `WXEG4_PSO_THREADS`, clamped `1..8`) through Metal's async entry point, and resolve on first `setRenderPipelineState:` bind (swizzled) or property access with synchronous retry on failure; `device`/`label`/`setLabel:` work while pending. Nonzero-options/reflection render PSOs, compute PSOs and libraries remain synchronous. Set `WXEG4_PSO_ASYNC_MODE=sync` (or `WXEG4_PSO_ASYNC=0`) to restore synchronous creation.
@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: eliminate async PSO priority inversion and mixed-compile oversubscription under CPU load (switched submit queue from `QOS_CLASS_UTILITY` to `QOS_CLASS_USER_INITIATED`, added out-of-order waiter promotion for queued/unstarted pending PSOs, unified the compute/sync-render gate with the async render in-flight budget with sync-waiter priority, switched pending-PSO completion wait from single-signal `dispatch_semaphore_t` to multi-waiter `dispatch_group_t`, and cache-line-aligned queue vs. encoder-dedup locks).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: copy `MTLRenderPipelineDescriptor` when queuing deferred async render PSOs (preventing wrong/corrupted pipelines or crashes when callers reuse/mutate descriptors immediately after returning, reproduced on a 6-PSO burst), synchronize `label`/`setLabel:` and propagate pending labels on completion, record PSO timings before waking waiters, guard `kIOMainPortDefault` with `@available(macOS 12.0, *)` for macOS 11 compatibility, and cache `MTLTextureDescriptor` selector checks plus pre-filter by `surfaceID` in the IOSurface texture cache.
 - `extras/mtl-compat/test_mtl_compat.m`: cover immediate descriptor mutation, pending `setLabel:` propagation, and a 6-PSO queued burst exceeding online CPU concurrency.
 

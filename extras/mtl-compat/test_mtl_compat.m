@@ -299,7 +299,9 @@ int main(void) {
                 bd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
                 [(id)burstPsos[i] setLabel:[NSString stringWithFormat:@"wxeg4-burst-ok-%d", i]];
             }
-            for (int i = 0; i < kBurst; i++) {
+            // Bind out-of-order (tail first) to exercise waiter promotion from the queue.
+            for (int n = kBurst - 1; n >= 0; n--) {
+                int i = n;
                 id<MTLCommandBuffer> bcb = [q commandBuffer];
                 id<MTLRenderCommandEncoder> benc = [bcb renderCommandEncoderWithDescriptor:arp];
                 [benc setRenderPipelineState:burstPsos[i]];
@@ -324,7 +326,7 @@ int main(void) {
                 fprintf(stderr, "FAIL: burst pixel rgba=%u,%u,%u,%u\n", bpx[0], bpx[1], bpx[2], bpx[3]);
                 return 11;
             }
-            printf("Async burst (6 queued) mutate+label+pixel: PASS\n");
+            printf("Async burst (6 queued, tail-first promotion) mutate+label+pixel: PASS\n");
 
             // Also verify options:0 reflection:NULL overload defers asynchronously.
             MTLRenderPipelineDescriptor *od = [MTLRenderPipelineDescriptor new];

@@ -240,7 +240,6 @@ static void wxeg4LogTexture(const char *tag, MTLTextureDescriptor *desc, IOSurfa
 // com.apple.MTLCompilerConnectionQueue free to accept the next job instead
 // of holding it inside xpc_connection_send_message_with_reply_sync.
 // adapter.dylib's _xe_air_lock stays inside each MTLCompilerService.
-static dispatch_semaphore_t gWxeg4PsoGate = NULL;
 static mach_timebase_info_data_t gWxeg4Timebase;
 static uint64_t gWxeg4PsoSyncCount = 0;
 static uint64_t gWxeg4CompileOverlap = 0;
@@ -258,12 +257,8 @@ static inline uint64_t wxeg4PsoNowNs(void) {
     return (uint64_t)((unsigned __int128)ticks * (unsigned __int128)gWxeg4Timebase.numer /
                       (unsigned __int128)gWxeg4Timebase.denom);
 }
-static inline void wxeg4PsoGateWait(void) {
-    if (gWxeg4PsoGate) dispatch_semaphore_wait(gWxeg4PsoGate, DISPATCH_TIME_FOREVER);
-}
-static inline void wxeg4PsoGateSignal(void) {
-    if (gWxeg4PsoGate) dispatch_semaphore_signal(gWxeg4PsoGate);
-}
+static void wxeg4PsoGateWait(void);
+static void wxeg4PsoGateSignal(void);
 static void wxeg4PsoRecord(uint64_t startNs, uint64_t workStartNs, const char *kind) {
     uint64_t endNs = wxeg4PsoNowNs();
     uint64_t dt = endNs >= startNs ? endNs - startNs : 0;
@@ -314,11 +309,12 @@ enum { kWxeg4PsoModeSync = 0, kWxeg4PsoModeProxy = 1, kWxeg4PsoModeSkip = 2 };
 static int gWxeg4PsoAsyncMode = -1;
 static int gWxeg4StateDedup = -1;
 static unsigned gWxeg4PsoMaxInFlight = 2;
-static pthread_mutex_t gWxeg4PsoQueueLock = PTHREAD_MUTEX_INITIALIZER;
+static __attribute__((aligned(64))) pthread_mutex_t gWxeg4PsoQueueLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gWxeg4PsoQueueCond = PTHREAD_COND_INITIALIZER;
 static unsigned gWxeg4PsoInFlight = 0;
+static unsigned gWxeg4PsoSyncWaiters = 0;
+static uint64_t gWxeg4PsoPromoted = 0;
 static dispatch_queue_t gWxeg4PsoSubmitQueue = NULL;
-static uint64_t gWxeg4PsoDedupSkipped = 0;
-static uint64_t gWxeg4AsyncDrawsSkipped = 0;
 typedef struct Wxeg4PsoQueueNode {
     id job;
     struct Wxeg4PsoQueueNode *next;
@@ -331,8 +327,10 @@ typedef struct {
     uintptr_t lastPso;
     uint8_t skipDraws;
 } Wxeg4EncState;
+static __attribute__((aligned(64))) os_unfair_lock gWxeg4EncLock = OS_UNFAIR_LOCK_INIT;
 static Wxeg4EncState gWxeg4EncStates[kWxeg4EncSlots];
-static os_unfair_lock gWxeg4EncLock = OS_UNFAIR_LOCK_INIT;
+static __attribute__((aligned(64))) uint64_t gWxeg4PsoDedupSkipped = 0;
+static uint64_t gWxeg4AsyncDrawsSkipped = 0;
 
 static inline unsigned wxeg4EncSlotIdx(uintptr_t enc) {
     return (unsigned)((enc >> 6) & (kWxeg4EncSlots - 1));
@@ -394,16 +392,20 @@ static void wxeg4PsoPump(void);
     NSString *_label;
     id _pso;
     NSError *_error;
-    dispatch_semaphore_t _done;
+    dispatch_group_t _done;
     uint64_t _startNs;
     uint64_t _workStartNs;
     int32_t _ready;
     int32_t _retryDone;
+    int32_t _queued;
+    int32_t _started;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)dev descriptor:(MTLRenderPipelineDescriptor *)desc;
 - (void)wxeg4CompleteWithPso:(id)pso error:(NSError *)err;
 - (id)wxeg4ResolveInternal;
 @end
+
+static void wxeg4PromoteAndStartIfPending(Wxeg4PendingRenderPSO *job);
 
 @implementation Wxeg4PendingRenderPSO
 - (instancetype)initWithDevice:(id<MTLDevice>)dev descriptor:(MTLRenderPipelineDescriptor *)desc {
@@ -419,10 +421,13 @@ static void wxeg4PsoPump(void);
         return nil;
     }
     _label = [[_desc label] copy];
-    _done = dispatch_semaphore_create(0);
+    _done = dispatch_group_create();
+    dispatch_group_enter(_done);
     _startNs = wxeg4PsoNowNs();
     _ready = 0;
     _retryDone = 0;
+    _queued = 0;
+    _started = 0;
     return self;
 }
 - (void)dealloc {
@@ -431,7 +436,10 @@ static void wxeg4PsoPump(void);
     [_label release];
     [_pso release];
     [_error release];
-    if (_done) dispatch_release(_done);
+    if (_done) {
+        if (!__atomic_load_n(&_ready, __ATOMIC_ACQUIRE)) dispatch_group_leave(_done);
+        dispatch_release(_done);
+    }
     [super dealloc];
 }
 - (id<MTLDevice>)device { return _device; }
@@ -454,11 +462,13 @@ static void wxeg4PsoPump(void);
         if (_pso && !_error && _label) [_pso setLabel:_label];
         __atomic_store_n(&_ready, 1, __ATOMIC_RELEASE);
     }
-    dispatch_semaphore_signal(_done);
+    dispatch_group_leave(_done);
 }
 - (id)wxeg4ResolveInternal {
-    if (!__atomic_load_n(&_ready, __ATOMIC_ACQUIRE))
-        dispatch_semaphore_wait(_done, DISPATCH_TIME_FOREVER);
+    if (!__atomic_load_n(&_ready, __ATOMIC_ACQUIRE)) {
+        wxeg4PromoteAndStartIfPending(self);
+        dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
+    }
     id res = _pso;
     if (!res && !__atomic_load_n(&_retryDone, __ATOMIC_ACQUIRE)) {
         @synchronized(self) {
@@ -493,16 +503,41 @@ static void wxeg4PsoPump(void);
 }
 @end
 
+static void wxeg4PsoGateWait(void) {
+    pthread_mutex_lock(&gWxeg4PsoQueueLock);
+    gWxeg4PsoSyncWaiters++;
+    while (gWxeg4PsoInFlight >= gWxeg4PsoMaxInFlight)
+        pthread_cond_wait(&gWxeg4PsoQueueCond, &gWxeg4PsoQueueLock);
+    gWxeg4PsoSyncWaiters--;
+    gWxeg4PsoInFlight++;
+    const BOOL shouldPump = (gWxeg4PsoSyncWaiters == 0 &&
+                             gWxeg4PsoInFlight < gWxeg4PsoMaxInFlight &&
+                             gWxeg4PsoQueueHead != NULL);
+    pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+    if (shouldPump) wxeg4PsoPump();
+}
+
+static void wxeg4PsoGateSignal(void) {
+    BOOL wakeSync = NO;
+    pthread_mutex_lock(&gWxeg4PsoQueueLock);
+    if (gWxeg4PsoInFlight > 0) gWxeg4PsoInFlight--;
+    if (gWxeg4PsoSyncWaiters > 0 && gWxeg4PsoInFlight < gWxeg4PsoMaxInFlight) {
+        pthread_cond_broadcast(&gWxeg4PsoQueueCond);
+        wakeSync = YES;
+    }
+    pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+    if (!wakeSync) wxeg4PsoPump();
+}
+
 static void wxeg4StartRenderJob(Wxeg4PendingRenderPSO *job) {
+    // Exactly one thread (submit queue or promoting waiter) wins submission.
+    if (__atomic_exchange_n(&job->_started, 1, __ATOMIC_ACQ_REL) != 0) return;
     job->_workStartNs = wxeg4PsoNowNs();
     void (^handler)(id, NSError *) = [^(id<MTLRenderPipelineState> pso, NSError *err) {
         if (!pso || err) wxeg4LogError("newRenderPSOSimpleAsync", err, 0);
         wxeg4PsoRecord(job->_startNs, job->_workStartNs, "render");
         [job wxeg4CompleteWithPso:pso error:err];
-        pthread_mutex_lock(&gWxeg4PsoQueueLock);
-        if (gWxeg4PsoInFlight > 0) gWxeg4PsoInFlight--;
-        pthread_mutex_unlock(&gWxeg4PsoQueueLock);
-        wxeg4PsoPump();
+        wxeg4PsoGateSignal();
     } copy];
     orig_newRenderPSOSimpleAsync(job->_device,
                                  @selector(newRenderPipelineStateWithDescriptor:completionHandler:),
@@ -510,22 +545,58 @@ static void wxeg4StartRenderJob(Wxeg4PendingRenderPSO *job) {
     [handler release];
 }
 
+static void wxeg4PromoteAndStartIfPending(Wxeg4PendingRenderPSO *job) {
+    if (!job || __atomic_load_n(&job->_started, __ATOMIC_ACQUIRE)) return;
+    const char *qlabel = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    if (wxeg4_on_compiler_connection_queue(qlabel)) return;
+    BOOL tookNode = NO;
+    pthread_mutex_lock(&gWxeg4PsoQueueLock);
+    if (job->_queued) {
+        Wxeg4PsoQueueNode **pp = &gWxeg4PsoQueueHead;
+        Wxeg4PsoQueueNode *prev = NULL;
+        while (*pp) {
+            Wxeg4PsoQueueNode *cur = *pp;
+            if (cur->job == job) {
+                *pp = cur->next;
+                if (cur == gWxeg4PsoQueueTail) gWxeg4PsoQueueTail = prev;
+                free(cur);
+                job->_queued = 0;
+                // Prioritize the frame-critical waiter immediately instead of
+                // blocking behind speculative queued builds on a saturated CPU.
+                gWxeg4PsoInFlight++;
+                tookNode = YES;
+                break;
+            }
+            prev = cur;
+            pp = &cur->next;
+        }
+    }
+    pthread_mutex_unlock(&gWxeg4PsoQueueLock);
+    if (tookNode || !__atomic_load_n(&job->_started, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&gWxeg4PsoPromoted, 1, __ATOMIC_RELAXED);
+        wxeg4StartRenderJob(job);
+        if (tookNode) [job release];
+    }
+}
+
 static void wxeg4PsoPump(void) {
     for (;;) {
         pthread_mutex_lock(&gWxeg4PsoQueueLock);
         Wxeg4PsoQueueNode *node = gWxeg4PsoQueueHead;
-        if (!node || gWxeg4PsoInFlight >= gWxeg4PsoMaxInFlight) {
+        if (!node || gWxeg4PsoSyncWaiters > 0 || gWxeg4PsoInFlight >= gWxeg4PsoMaxInFlight) {
             pthread_mutex_unlock(&gWxeg4PsoQueueLock);
             break;
         }
         gWxeg4PsoQueueHead = node->next;
         if (!gWxeg4PsoQueueHead) gWxeg4PsoQueueTail = NULL;
+        Wxeg4PendingRenderPSO *job = (Wxeg4PendingRenderPSO *)node->job;
+        job->_queued = 0;
         gWxeg4PsoInFlight++;
         pthread_mutex_unlock(&gWxeg4PsoQueueLock);
-        Wxeg4PendingRenderPSO *job = (Wxeg4PendingRenderPSO *)node->job;
         free(node);
-        // Submit off the render/UI thread at utility QoS so descriptor
-        // serialization and XPC handoff do not steal frame time on 2C/4T CPUs.
+        // Submit off the render/UI thread at USER_INITIATED QoS so descriptor
+        // serialization and XPC handoff avoid frame stalls without starving
+        // under CPU load or downgrading MTLCompilerService's QoS voucher.
         if (gWxeg4PsoSubmitQueue) {
             dispatch_async(gWxeg4PsoSubmitQueue, ^{
                 @autoreleasepool {
@@ -949,6 +1020,7 @@ static id wxeg4EnqueueAsyncRenderPSO(id dev, MTLRenderPipelineDescriptor *useDes
         node->job = [job retain];
         node->next = NULL;
         pthread_mutex_lock(&gWxeg4PsoQueueLock);
+        job->_queued = 1;
         if (gWxeg4PsoQueueTail) gWxeg4PsoQueueTail->next = node;
         else gWxeg4PsoQueueHead = node;
         gWxeg4PsoQueueTail = node;
@@ -1497,11 +1569,10 @@ __attribute__((constructor))
 static void wxeg4_install_mtl_compat(void) {
     mach_timebase_info(&gWxeg4Timebase);
     unsigned conc = wxeg4ChooseCompileConcurrency();
-    gWxeg4PsoGate = dispatch_semaphore_create((long)conc);
     gWxeg4PsoMaxInFlight = conc;
     gWxeg4PsoSubmitQueue = dispatch_queue_create(
         "com.xeplus.wxeg4.pso-submit",
-        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
     gWxeg4PendingPSOCls = objc_getClass("Wxeg4PendingRenderPSO");
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
