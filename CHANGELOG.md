@@ -4,6 +4,9 @@
 
 ### Changed
 
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: dispatch queued async render PSO submissions onto a `QOS_CLASS_UTILITY` concurrent queue so descriptor serialization and XPC handoff stay off the render/UI thread.
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: add opt-in `WXEG4_PSO_ASYNC_MODE=skip` (non-blocking at `setRenderPipelineState:`; skips draws using not-yet-compiled PSOs until ready, with draw wrappers installed only in `skip` mode).
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: add per-encoder `setRenderPipelineState:` deduplication (16-slot locked table cleared on `endEncoding`; disable with `WXEG4_STATE_DEDUP=0`).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: defer synchronous render PSO creation asynchronously. `newRenderPipelineStateWithDescriptor:error:` and `newRenderPipelineStateWithDescriptor:options:reflection:error:` (when `options == 0 && reflection == nil`) now return a `Wxeg4PendingRenderPSO` immediately, queue builds bounded to `hw.physicalcpu` (override `WXEG4_PSO_THREADS`, clamped `1..8`) through Metal's async entry point, and resolve on first `setRenderPipelineState:` bind (swizzled) or property access with synchronous retry on failure; `device`/`label`/`setLabel:` work while pending. Nonzero-options/reflection render PSOs, compute PSOs and libraries remain synchronous. Set `WXEG4_PSO_ASYNC_MODE=sync` (or `WXEG4_PSO_ASYNC=0`) to restore synchronous creation.
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: cap the IOSurface texture cache at 128 MB total / 32 MB per surface with LRU byte-budget eviction and opt-in `WXEG4_TEX_CACHE_STATS=1` hit/miss/eviction logging.
 - `extras/mtl-compat/bench_mtl_compile.m`: sanitize non-identifier characters in `--tag` and add `render_pso_resolve_ms` so deferred async render PSO benchmarks report real compile wait time.

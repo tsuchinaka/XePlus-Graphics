@@ -20,6 +20,7 @@
 #import <string.h>
 #import <unistd.h>
 #import <pthread.h>
+#import <os/lock.h>
 #import <sys/sysctl.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -187,6 +188,13 @@ static id (*orig_newRenderPSO)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipeli
 static void (*orig_newRenderPSOSimpleAsync)(id, SEL, MTLRenderPipelineDescriptor *, id) = NULL;
 static void (*orig_newRenderPSOAsync)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, id) = NULL;
 static void (*orig_setRenderPipelineState)(id, SEL, id) = NULL;
+static void (*orig_endEncoding)(id, SEL) = NULL;
+static void (*orig_drawPrim)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger) = NULL;
+static void (*orig_drawPrimInst)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_drawPrimInstBase)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger) = NULL;
+static void (*orig_drawIdx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger) = NULL;
+static void (*orig_drawIdxInst)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger) = NULL;
+static void (*orig_drawIdxInstBase)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger) = NULL;
 static Class gWxeg4PendingPSOCls = Nil;
 static void (*orig_cmdBufDidComplete)(id, SEL, unsigned long long, unsigned long long, NSError *) = NULL;
 static id (*orig_newTexWithDesc)(id, SEL, MTLTextureDescriptor *) = NULL;
@@ -300,25 +308,78 @@ static void wxeg4PsoRecord(uint64_t startNs, uint64_t workStartNs, const char *k
 // it. Concurrency is bounded to the online CPU count so bursts compile in
 // parallel without flooding the compiler service.
 
-static int gWxeg4PsoAsync = -1;
-static unsigned gWxeg4PsoMaxInFlight = 4;
+// Async PSO modes: 0=sync, 1=proxy (default, resolves/waits at bind),
+// 2=skip (non-blocking at bind; skips draws until pending PSO finishes).
+enum { kWxeg4PsoModeSync = 0, kWxeg4PsoModeProxy = 1, kWxeg4PsoModeSkip = 2 };
+static int gWxeg4PsoAsyncMode = -1;
+static int gWxeg4StateDedup = -1;
+static unsigned gWxeg4PsoMaxInFlight = 2;
 static pthread_mutex_t gWxeg4PsoQueueLock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned gWxeg4PsoInFlight = 0;
+static dispatch_queue_t gWxeg4PsoSubmitQueue = NULL;
+static uint64_t gWxeg4PsoDedupSkipped = 0;
+static uint64_t gWxeg4AsyncDrawsSkipped = 0;
 typedef struct Wxeg4PsoQueueNode {
     id job;
     struct Wxeg4PsoQueueNode *next;
 } Wxeg4PsoQueueNode;
 static Wxeg4PsoQueueNode *gWxeg4PsoQueueHead = NULL, *gWxeg4PsoQueueTail = NULL;
 
-static inline BOOL wxeg4PsoAsyncEnabled(void) {
-    int v = __atomic_load_n(&gWxeg4PsoAsync, __ATOMIC_RELAXED);
+enum { kWxeg4EncSlots = 16 };
+typedef struct {
+    uintptr_t enc;
+    uintptr_t lastPso;
+    uint8_t skipDraws;
+} Wxeg4EncState;
+static Wxeg4EncState gWxeg4EncStates[kWxeg4EncSlots];
+static os_unfair_lock gWxeg4EncLock = OS_UNFAIR_LOCK_INIT;
+
+static inline unsigned wxeg4EncSlotIdx(uintptr_t enc) {
+    return (unsigned)((enc >> 6) & (kWxeg4EncSlots - 1));
+}
+static inline BOOL wxeg4EncSkipping(id enc) {
+    const uintptr_t key = (uintptr_t)enc;
+    os_unfair_lock_lock(&gWxeg4EncLock);
+    const Wxeg4EncState *s = &gWxeg4EncStates[wxeg4EncSlotIdx(key)];
+    const BOOL skip = (s->enc == key && s->skipDraws != 0);
+    os_unfair_lock_unlock(&gWxeg4EncLock);
+    if (skip) __atomic_add_fetch(&gWxeg4AsyncDrawsSkipped, 1, __ATOMIC_RELAXED);
+    return skip;
+}
+static inline void wxeg4EncClear(id enc) {
+    const uintptr_t key = (uintptr_t)enc;
+    os_unfair_lock_lock(&gWxeg4EncLock);
+    Wxeg4EncState *s = &gWxeg4EncStates[wxeg4EncSlotIdx(key)];
+    if (s->enc == key) { s->enc = 0; s->lastPso = 0; s->skipDraws = 0; }
+    os_unfair_lock_unlock(&gWxeg4EncLock);
+}
+
+static inline int wxeg4PsoAsyncMode(void) {
+    int v = __atomic_load_n(&gWxeg4PsoAsyncMode, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
         const char *mode = getenv("WXEG4_PSO_ASYNC_MODE");
         const char *e = getenv("WXEG4_PSO_ASYNC");
-        BOOL off = (e && e[0] == '0' && e[1] == 0) ||
-                   (mode && strcmp(mode, "sync") == 0);
-        v = !off && orig_newRenderPSOSimpleAsync != NULL;
-        __atomic_store_n(&gWxeg4PsoAsync, v, __ATOMIC_RELAXED);
+        if (!orig_newRenderPSOSimpleAsync || (e && e[0] == '0' && e[1] == 0) ||
+            (mode && strcmp(mode, "sync") == 0)) {
+            v = kWxeg4PsoModeSync;
+        } else if (mode && strcmp(mode, "skip") == 0) {
+            v = kWxeg4PsoModeSkip;
+        } else {
+            v = kWxeg4PsoModeProxy;
+        }
+        __atomic_store_n(&gWxeg4PsoAsyncMode, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static inline BOOL wxeg4PsoAsyncEnabled(void) {
+    return wxeg4PsoAsyncMode() != kWxeg4PsoModeSync;
+}
+static inline BOOL wxeg4StateDedupEnabled(void) {
+    int v = __atomic_load_n(&gWxeg4StateDedup, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("WXEG4_STATE_DEDUP");
+        v = !(e && e[0] == '0' && e[1] == 0);
+        __atomic_store_n(&gWxeg4StateDedup, v, __ATOMIC_RELAXED);
     }
     return v != 0;
 }
@@ -461,24 +522,103 @@ static void wxeg4PsoPump(void) {
         if (!gWxeg4PsoQueueHead) gWxeg4PsoQueueTail = NULL;
         gWxeg4PsoInFlight++;
         pthread_mutex_unlock(&gWxeg4PsoQueueLock);
-        id job = node->job;
+        Wxeg4PendingRenderPSO *job = (Wxeg4PendingRenderPSO *)node->job;
         free(node);
-        wxeg4StartRenderJob((Wxeg4PendingRenderPSO *)job);
-        [job release];
+        // Submit off the render/UI thread at utility QoS so descriptor
+        // serialization and XPC handoff do not steal frame time on 2C/4T CPUs.
+        if (gWxeg4PsoSubmitQueue) {
+            dispatch_async(gWxeg4PsoSubmitQueue, ^{
+                @autoreleasepool {
+                    wxeg4StartRenderJob(job);
+                    [job release];
+                }
+            });
+        } else {
+            wxeg4StartRenderJob(job);
+            [job release];
+        }
     }
 }
 
 static void wxeg4_setRenderPipelineState(id self, SEL _cmd, id pso) {
     if (pso && object_getClass(pso) == gWxeg4PendingPSOCls) {
         Wxeg4PendingRenderPSO *pending = (Wxeg4PendingRenderPSO *)pso;
+        if (wxeg4PsoAsyncMode() == kWxeg4PsoModeSkip &&
+            !__atomic_load_n(&pending->_ready, __ATOMIC_ACQUIRE)) {
+            const uintptr_t key = (uintptr_t)self;
+            os_unfair_lock_lock(&gWxeg4EncLock);
+            Wxeg4EncState *s = &gWxeg4EncStates[wxeg4EncSlotIdx(key)];
+            s->enc = key;
+            s->lastPso = 0;
+            s->skipDraws = 1;
+            os_unfair_lock_unlock(&gWxeg4EncLock);
+            return;
+        }
         id resolved = [pending wxeg4ResolveInternal];
         if (!resolved) {
             wxeg4LogError("setRenderPipelineState-pending", pending->_error, 0);
+            if (wxeg4PsoAsyncMode() == kWxeg4PsoModeSkip) {
+                const uintptr_t key = (uintptr_t)self;
+                os_unfair_lock_lock(&gWxeg4EncLock);
+                Wxeg4EncState *s = &gWxeg4EncStates[wxeg4EncSlotIdx(key)];
+                s->enc = key;
+                s->lastPso = 0;
+                s->skipDraws = 1;
+                os_unfair_lock_unlock(&gWxeg4EncLock);
+            }
             return;
         }
         pso = resolved;
     }
+    const uintptr_t key = (uintptr_t)self;
+    const uintptr_t psoKey = (uintptr_t)pso;
+    const BOOL dedup = wxeg4StateDedupEnabled() && psoKey != 0;
+    BOOL skipBind = NO;
+    os_unfair_lock_lock(&gWxeg4EncLock);
+    Wxeg4EncState *s = &gWxeg4EncStates[wxeg4EncSlotIdx(key)];
+    if (dedup && s->enc == key && s->skipDraws == 0 && s->lastPso == psoKey) {
+        skipBind = YES;
+    } else {
+        s->enc = key;
+        s->lastPso = psoKey;
+        s->skipDraws = 0;
+    }
+    os_unfair_lock_unlock(&gWxeg4EncLock);
+    if (skipBind) {
+        __atomic_add_fetch(&gWxeg4PsoDedupSkipped, 1, __ATOMIC_RELAXED);
+        return;
+    }
     if (orig_setRenderPipelineState) orig_setRenderPipelineState(self, _cmd, pso);
+}
+
+static void wxeg4_endEncoding(id self, SEL _cmd) {
+    wxeg4EncClear(self);
+    if (orig_endEncoding) orig_endEncoding(self, _cmd);
+}
+
+static void wxeg4_drawPrim(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger start, NSUInteger count) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawPrim) orig_drawPrim(self, _cmd, t, start, count);
+}
+static void wxeg4_drawPrimInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger start, NSUInteger count, NSUInteger inst) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawPrimInst) orig_drawPrimInst(self, _cmd, t, start, count, inst);
+}
+static void wxeg4_drawPrimInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger start, NSUInteger count, NSUInteger inst, NSUInteger baseInst) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawPrimInstBase) orig_drawPrimInstBase(self, _cmd, t, start, count, inst, baseInst);
+}
+static void wxeg4_drawIdx(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id buf, NSUInteger off) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawIdx) orig_drawIdx(self, _cmd, t, count, it, buf, off);
+}
+static void wxeg4_drawIdxInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id buf, NSUInteger off, NSUInteger inst) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawIdxInst) orig_drawIdxInst(self, _cmd, t, count, it, buf, off, inst);
+}
+static void wxeg4_drawIdxInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id buf, NSUInteger off, NSUInteger inst, NSInteger baseV, NSUInteger baseInst) {
+    if (wxeg4EncSkipping(self)) return;
+    if (orig_drawIdxInstBase) orig_drawIdxInstBase(self, _cmd, t, count, it, buf, off, inst, baseV, baseInst);
 }
 
 static void (*orig_setVertexBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
@@ -1359,6 +1499,9 @@ static void wxeg4_install_mtl_compat(void) {
     unsigned conc = wxeg4ChooseCompileConcurrency();
     gWxeg4PsoGate = dispatch_semaphore_create((long)conc);
     gWxeg4PsoMaxInFlight = conc;
+    gWxeg4PsoSubmitQueue = dispatch_queue_create(
+        "com.xeplus.wxeg4.pso-submit",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
     gWxeg4PendingPSOCls = objc_getClass("Wxeg4PendingRenderPSO");
     gSelSetVertexBuffer       = @selector(setVertexBuffer:offset:atIndex:);
     gSelSetVertexBufferOffset = @selector(setVertexBufferOffset:atIndex:);
@@ -1434,6 +1577,32 @@ static void wxeg4_install_mtl_compat(void) {
         orig_setRenderPipelineState = (void (*)(id, SEL, id))
             swizzleIfMatching(igEncCls, @selector(setRenderPipelineState:), "v24@0:8@16",
                               (IMP)wxeg4_setRenderPipelineState);
+        orig_endEncoding = (void (*)(id, SEL))
+            swizzleIfMatching(igEncCls, @selector(endEncoding), "v16@0:8",
+                              (IMP)wxeg4_endEncoding);
+        // Install draw-skip wrappers only when WXEG4_PSO_ASYNC_MODE=skip is requested
+        // (zero overhead in default proxy and sync modes).
+        const char *modeEnv = getenv("WXEG4_PSO_ASYNC_MODE");
+        if (modeEnv && strcmp(modeEnv, "skip") == 0) {
+            orig_drawPrim = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawPrimitives:vertexStart:vertexCount:),
+                                  "v40@0:8Q16Q24Q32", (IMP)wxeg4_drawPrim);
+            orig_drawPrimInst = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:),
+                                  "v48@0:8Q16Q24Q32Q40", (IMP)wxeg4_drawPrimInst);
+            orig_drawPrimInstBase = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:),
+                                  "v56@0:8Q16Q24Q32Q40Q48", (IMP)wxeg4_drawPrimInstBase);
+            orig_drawIdx = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:),
+                                  "v56@0:8Q16Q24Q32@40Q48", (IMP)wxeg4_drawIdx);
+            orig_drawIdxInst = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:),
+                                  "v64@0:8Q16Q24Q32@40Q48Q56", (IMP)wxeg4_drawIdxInst);
+            orig_drawIdxInstBase = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))
+                swizzleIfMatching(igEncCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:),
+                                  "v80@0:8Q16Q24Q32@40Q48Q56q64Q72", (IMP)wxeg4_drawIdxInstBase);
+        }
     }
 
     Class encCls = objc_getClass("_MTLCommandEncoder");

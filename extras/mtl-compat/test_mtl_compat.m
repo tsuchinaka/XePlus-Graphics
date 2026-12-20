@@ -361,6 +361,40 @@ int main(void) {
                 return 11;
             }
             printf("Async options:0 reflection:nil mutate+pixel: PASS\n");
+
+            // 8. State deduplication safety: A -> A (dedup), B, A must all render
+            //    accurately, and a fresh encoder after endEncoding must rebind A.
+            id<MTLCommandBuffer> dcb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> denc = [dcb renderCommandEncoderWithDescriptor:arp];
+            [denc setRenderPipelineState:apso]; // green
+            [denc setRenderPipelineState:apso]; // redundant (dedup)
+            [denc setRenderPipelineState:opso]; // blue
+            [denc setRenderPipelineState:apso]; // back to green
+            [denc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [denc endEncoding];
+            [dcb commit];
+            [dcb waitUntilCompleted];
+            uint8_t dpx[4] = {0};
+            [rt getBytes:dpx bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            if (!(dpx[1] > 150 && dpx[0] < 100 && dpx[2] < 100)) {
+                fprintf(stderr, "FAIL: PSO dedup A->A->B->A pixel rgba=%u,%u,%u,%u\n",
+                        dpx[0], dpx[1], dpx[2], dpx[3]);
+                return 12;
+            }
+            id<MTLCommandBuffer> dcb2 = [q commandBuffer];
+            id<MTLRenderCommandEncoder> denc2 = [dcb2 renderCommandEncoderWithDescriptor:arp];
+            [denc2 setRenderPipelineState:opso]; // blue in fresh encoder
+            [denc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [denc2 endEncoding];
+            [dcb2 commit];
+            [dcb2 waitUntilCompleted];
+            [rt getBytes:dpx bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            if (!(dpx[2] > 180 && dpx[0] < 80)) {
+                fprintf(stderr, "FAIL: PSO dedup new encoder pixel rgba=%u,%u,%u,%u\n",
+                        dpx[0], dpx[1], dpx[2], dpx[3]);
+                return 12;
+            }
+            printf("Per-encoder PSO state dedup (A->A->B->A + endEncoding reset): PASS\n");
         }
 
         printf("ALL METAL 14+ / OPENGL-TO-METAL COMPATIBILITY CHECKS PASSED\n");
