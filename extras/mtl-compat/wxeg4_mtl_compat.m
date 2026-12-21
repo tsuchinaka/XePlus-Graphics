@@ -768,6 +768,72 @@ static BOOL wxeg4_supportsDynamicAttributeStride(id self, SEL _cmd) {
     return orig_supportsDynamicAttributeStride ? orig_supportsDynamicAttributeStride(self, _cmd) : NO;
 }
 
+// --- Legacy-device truth patches ---
+// The Big Sur MTLIGAccelDevice inherits these optional-capability getters from
+// Tahoe's _MTLDevice defaults. Several claim features the 16.0.32 driver cannot
+// actually create (shared texture handles, binary archives/libraries, dynamic
+// libraries, CMP/GFX indirect command buffers), one refers to absent ray-tracing
+// hardware, and supportsPlacementSparse throws NSInvalidArgumentException on
+// the legacy device. Answer conservative NO only for MTLIGAccel* devices; other
+// devices keep the original implementation. Encodings are verified before
+// swizzling and a second invocation leaves the first wrapper/IMP in place.
+typedef BOOL (*Wxeg4BoolGetterFn)(id, SEL);
+typedef struct {
+    SEL sel;
+    Wxeg4BoolGetterFn orig;
+} Wxeg4LegacyFalseEntry;
+enum { kWxeg4LegacyFalseMax = 10 };
+static Wxeg4LegacyFalseEntry gWxeg4LegacyFalse[kWxeg4LegacyFalseMax];
+
+static BOOL wxeg4_legacyFalseBool(id self, SEL _cmd) {
+    if (isLegacyIntelMetalClass(object_getClass(self))) return NO;
+    for (size_t i = 0; i < kWxeg4LegacyFalseMax; i++) {
+        if (gWxeg4LegacyFalse[i].sel == _cmd) {
+            Wxeg4BoolGetterFn orig = gWxeg4LegacyFalse[i].orig;
+            return orig ? orig(self, _cmd) : NO;
+        }
+    }
+    return NO;
+}
+
+static void wxeg4SwizzleLegacyFalse(Class devCls, const char *selName) {
+    if (!devCls) return;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(devCls, sel);
+    if (!m) return;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || (strcmp(enc, "B16@0:8") != 0 && strcmp(enc, "c16@0:8") != 0)) return;
+    Wxeg4BoolGetterFn prev = (Wxeg4BoolGetterFn)method_setImplementation(m, (IMP)wxeg4_legacyFalseBool);
+    if (!prev || prev == (Wxeg4BoolGetterFn)wxeg4_legacyFalseBool) return; // already wrapped
+    for (size_t i = 0; i < kWxeg4LegacyFalseMax; i++) {
+        if (gWxeg4LegacyFalse[i].sel == NULL || gWxeg4LegacyFalse[i].sel == sel) {
+            gWxeg4LegacyFalse[i].sel = sel;
+            gWxeg4LegacyFalse[i].orig = prev;
+            return;
+        }
+    }
+    // Table full: restore the original so no capability report is ever hidden.
+    method_setImplementation(m, (IMP)prev);
+}
+
+static void wxeg4InstallLegacyFalseCapabilities(Class devCls) {
+    static const char *const kSelectors[] = {
+        "supportsPlacementSparse",
+        "supportsSharedTextureHandles",
+        "supportsBinaryArchives",
+        "supportsBinaryLibraries",
+        "supportsDynamicLibraries",
+        "supportsStatefulDynamicLibraries",
+        "supportsCMPIndirectCommandBuffers",
+        "supportsGFXIndirectCommandBuffers",
+        "supportsRayTracingBuffersFromTables",
+        "supportsPrimitiveMotionBlur",
+    };
+    for (size_t i = 0; i < sizeof(kSelectors) / sizeof(kSelectors[0]); i++) {
+        wxeg4SwizzleLegacyFalse(devCls, kSelectors[i]);
+    }
+}
+
 static NSString *resolveIntelDeviceName(id dev) {
     NSString *resolved = nil;
     uint64_t regID = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, @selector(registryID));
@@ -1168,6 +1234,116 @@ static id wxeg4_newTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     id res = orig_newTexWithDesc ? orig_newTexWithDesc(self, _cmd, desc) : nil;
     if (!res) wxeg4LogTexture("newTextureWithDescriptor", desc, NULL, 0, res, YES);
     return res;
+}
+
+// --- macOS 26 MTLTextureViewDescriptor adapter ---
+// The 16.0.32 driver implements the legacy
+// newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: selector but
+// not the macOS 26 newTextureViewWithDescriptor: entry point inherited from
+// Tahoe's _MTLResource, which raises NSInvalidArgumentException. Rebuild the
+// request from the five public MTLTextureViewDescriptor fields and return nil
+// instead of throwing for malformed or unsupported combinations. The legacy
+// selector's Metal validation aborts the process on incompatible pixel formats
+// or texture types, so only provably compatible combinations reach it; unknown
+// cross-format views conservatively return nil (the new API previously threw).
+static BOOL wxeg4PixelFormatsViewCompatible(MTLPixelFormat src, MTLPixelFormat dst) {
+    if (src == dst) return YES;
+    switch (src) {
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+            return dst == MTLPixelFormatRGBA8Unorm || dst == MTLPixelFormatRGBA8Unorm_sRGB ||
+                   dst == MTLPixelFormatBGRA8Unorm || dst == MTLPixelFormatBGRA8Unorm_sRGB;
+        case MTLPixelFormatR16Unorm:  return dst == MTLPixelFormatR16Snorm;
+        case MTLPixelFormatR16Snorm:  return dst == MTLPixelFormatR16Unorm;
+        case MTLPixelFormatRG16Unorm: return dst == MTLPixelFormatRG16Snorm;
+        case MTLPixelFormatRG16Snorm: return dst == MTLPixelFormatRG16Unorm;
+        case MTLPixelFormatRGBA16Unorm: return dst == MTLPixelFormatRGBA16Snorm;
+        case MTLPixelFormatRGBA16Snorm: return dst == MTLPixelFormatRGBA16Unorm;
+        case MTLPixelFormatDepth24Unorm_Stencil8: return dst == MTLPixelFormatX24_Stencil8;
+        case MTLPixelFormatX24_Stencil8:          return dst == MTLPixelFormatDepth24Unorm_Stencil8;
+        case MTLPixelFormatDepth32Float_Stencil8: return dst == MTLPixelFormatX32_Stencil8;
+        case MTLPixelFormatX32_Stencil8:          return dst == MTLPixelFormatDepth32Float_Stencil8;
+        default: return NO;
+    }
+}
+
+static BOOL wxeg4TextureTypesViewCompatible(MTLTextureType src, MTLTextureType dst) {
+    if (src == dst) return YES;
+    switch (src) {
+        case MTLTextureType2DArray:
+            return dst == MTLTextureType2D;
+        case MTLTextureTypeCube:
+            return dst == MTLTextureType2D || dst == MTLTextureType2DArray;
+        case MTLTextureTypeCubeArray:
+            return dst == MTLTextureType2D || dst == MTLTextureType2DArray ||
+                   dst == MTLTextureTypeCube || dst == MTLTextureTypeCubeArray;
+        case MTLTextureType1DArray:
+            return dst == MTLTextureType1D;
+        default:
+            return NO;
+    }
+}
+
+static id wxeg4_newTextureViewWithDescriptor(id self, SEL _cmd, id descriptor) {
+    (void)_cmd;
+    if (!descriptor) return nil;
+    if (@available(macOS 26.0, *)) {
+        MTLPixelFormat srcFormat = MTLPixelFormatInvalid;
+        MTLTextureType srcType = MTLTextureType2D;
+        MTLPixelFormat pixelFormat = MTLPixelFormatInvalid;
+        MTLTextureType textureType = MTLTextureType2D;
+        NSRange levelRange = NSMakeRange(0, 1);
+        NSRange sliceRange = NSMakeRange(0, 1);
+        MTLTextureSwizzleChannels swizzle = MTLTextureSwizzleChannelsMake(
+            MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+        @try {
+            MTLTextureViewDescriptor *viewDesc = (MTLTextureViewDescriptor *)descriptor;
+            srcFormat = (MTLPixelFormat)[self pixelFormat];
+            srcType = (MTLTextureType)[self textureType];
+            pixelFormat = viewDesc.pixelFormat;
+            textureType = viewDesc.textureType;
+            levelRange = viewDesc.levelRange;
+            sliceRange = viewDesc.sliceRange;
+            swizzle = viewDesc.swizzle;
+        } @catch (__unused NSException *ex) {
+            return nil;
+        }
+        if (pixelFormat == MTLPixelFormatInvalid) return nil;
+        if (textureType < MTLTextureType1D || textureType > MTLTextureTypeTextureBuffer) return nil;
+        if (levelRange.length == 0 || sliceRange.length == 0) return nil;
+        if (levelRange.location > NSUIntegerMax - levelRange.length) return nil;
+        if (sliceRange.location > NSUIntegerMax - sliceRange.length) return nil;
+        if (swizzle.red > MTLTextureSwizzleAlpha || swizzle.green > MTLTextureSwizzleAlpha ||
+            swizzle.blue > MTLTextureSwizzleAlpha || swizzle.alpha > MTLTextureSwizzleAlpha) return nil;
+        if (!wxeg4PixelFormatsViewCompatible(srcFormat, pixelFormat)) return nil;
+        if (!wxeg4TextureTypesViewCompatible(srcType, textureType)) return nil;
+        SEL legacy = @selector(newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:);
+        if (![self respondsToSelector:legacy]) return nil;
+        @try {
+            return ((id (*)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange,
+                            MTLTextureSwizzleChannels))objc_msgSend)(
+                self, legacy, pixelFormat, textureType, levelRange, sliceRange, swizzle);
+        } @catch (__unused NSException *ex) {
+            return nil;
+        }
+    }
+    return nil;
+}
+
+static void wxeg4InstallTextureViewDescriptorAdapter(void) {
+    Class texCls = objc_getClass("MTLIGAccelTexture");
+    if (!texCls) return;
+    SEL sel = sel_registerName("newTextureViewWithDescriptor:");
+    Method inherited = class_getInstanceMethod(texCls, sel);
+    if (inherited) {
+        const char *enc = method_getTypeEncoding(inherited);
+        if (!enc || strcmp(enc, "@24@0:8@16") != 0) return;
+    }
+    // class_addMethod fails if MTLIGAccelTexture already implements the method
+    // directly (another copy of this shim, or a future driver): leave it alone.
+    class_addMethod(texCls, sel, (IMP)wxeg4_newTextureViewWithDescriptor, "@24@0:8@16");
 }
 
 static int gWxeg4LogIOSurf = -1;
@@ -1593,6 +1769,7 @@ static void wxeg4_install_mtl_compat(void) {
                     (BOOL (*)(id, SEL))method_setImplementation(m, (IMP)wxeg4_supportsDynamicAttributeStride);
             }
         }
+        wxeg4InstallLegacyFalseCapabilities(devCls);
         orig_deviceName = (NSString *(*)(id, SEL))
             swizzleIfMatching(devCls, @selector(name), "@16@0:8", (IMP)wxeg4_deviceName);
         orig_newLibraryWithSource = (id (*)(id, SEL, NSString *, MTLCompileOptions *, NSError **))
@@ -1637,6 +1814,7 @@ static void wxeg4_install_mtl_compat(void) {
             swizzleIfMatching(igDevCls, @selector(newTextureWithDescriptor:iosurface:plane:),
                               "@40@0:8@16^{__IOSurface=}24Q32", (IMP)wxeg4_newTexWithDescIOSurface);
     }
+    wxeg4InstallTextureViewDescriptorAdapter();
 
     // Default MoltenVK Argument Buffers OFF on legacy TGL 16.0.32 (avoids
     // RetroArch MoltenVK 1.3.0 encodeMetalArgumentBuffer SIGSEGV and Minecraft

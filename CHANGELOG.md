@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: add a `newTextureViewWithDescriptor:` adapter on `MTLIGAccelTexture` for macOS 26 SDK clients, mapping the public descriptor fields to the working legacy swizzle selector and returning `nil` instead of throwing for malformed or incompatible requests.
+
+### Fixed
+
+- `extras/mtl-compat/wxeg4_mtl_compat.m`: normalize legacy `MTLIGAccel*` capability getters that could throw (`supportsPlacementSparse`) or claim features the 16.0.32 driver cannot create (`supportsSharedTextureHandles`, binary archives/libraries, dynamic libraries, CMP/GFX indirect command buffers, ray-tracing buffer tables, primitive motion blur) to `NO`; `supportsFamily:`, argument-buffer, tessellation and read-write texture claims are unchanged.
+
 ## 0.0.5
 
 Use with XePlus 0.0.5 (0.0.4+ compatible).
