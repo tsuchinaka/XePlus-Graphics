@@ -652,7 +652,7 @@
     "source_file": "extras/va-compat/tgl_vp9_adapter.cpp",
     "source_sha256": "faeba1a3c7391ccbc2f70eef0a69b8142a1f4bbdba8244250e9c7e55005fefd3",
     "signed_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
-    "signed_sha256": "519500fab3ee82c42f5f72184e8e9876686b770a17c339a8107dfbfc13aa6f92",
+    "signed_sha256": "34ccc0c99b42b418ecd096c32e2a870af15cb1a4eb5ce99738d61198321bd8dd",
     "donor_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/AppleIntelTGLGraphicsVADriver.orig",
     "donor_sha256": "3eb19591d8b00c84771f3055f33c4765c33916bf56ea203283de9e6fe2a1cffd",
     "donor_tglva_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/TGLVA",
