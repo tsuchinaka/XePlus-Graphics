@@ -650,9 +650,9 @@
   "tahoe_vp9_adapter": {
     "contract": "Tahoe VP9 hardware decode: the signed Tahoe VA bundle adapter embeds the original Tiger Lake VA driver and its TGLVA/P companions in __TEXT sections, maps and relocates that graph itself (exposing local dyld/dladdr/dlopen/dlsym/TLS wrappers) because WebKit.GPU blocks mmap of donor files, keeps the untouched MOD-signed donor binaries under Contents/Resources/Donor, creates an ICL twin accelerator from the system AppleIntelICLGraphicsVADriver, appends its VP9 template entry (type 1, value 0x1000) to the accelerator description, routes VP9 sessions to the twin, and converts the twin Gen11 HCP batches to the Gen12 layout before submission.",
     "source_file": "extras/va-compat/tgl_vp9_adapter.cpp",
-    "source_sha256": "882f2b0c63f4f09329c866a8a642f5fc54e176d1a543139893d1236142d04404",
+    "source_sha256": "faeba1a3c7391ccbc2f70eef0a69b8142a1f4bbdba8244250e9c7e55005fefd3",
     "signed_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
-    "signed_sha256": "8653e2460e64ef13c5a4ec3e0df0cbc90cb70dcfc431afbed2b21f9c10d85705",
+    "signed_sha256": "519500fab3ee82c42f5f72184e8e9876686b770a17c339a8107dfbfc13aa6f92",
     "donor_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/AppleIntelTGLGraphicsVADriver.orig",
     "donor_sha256": "3eb19591d8b00c84771f3055f33c4765c33916bf56ea203283de9e6fe2a1cffd",
     "donor_tglva_file": "payloads/Tahoe/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/Resources/Donor/TGLVA",

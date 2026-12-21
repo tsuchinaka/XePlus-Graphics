@@ -6,15 +6,15 @@
 	<dict>
 		<key>Resources/Donor/AppleIntelTGLGraphicsVADriver.orig</key>
 		<data>
-		szKpIL/Pi+M8E//zEWP7dB3EK00=
+		i7Rknup5PmWJeHJtBkziRXrMv/Y=
 		</data>
 		<key>Resources/Donor/P</key>
 		<data>
-		BjxTlGOKtPuIN1Ur3SND3wVVFS0=
+		OrQtlAh7Amiq+b77TBVRyrA0XQE=
 		</data>
 		<key>Resources/Donor/TGLVA</key>
 		<data>
-		pspmmAKtDtiWAa/4W3lWBv9K6HE=
+		ZwyVN0Osubm+wPB5KF3xV/VzX7E=
 		</data>
 		<key>version.plist</key>
 		<data>
@@ -27,39 +27,39 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			GHO2TTFnlQaDgl+v0VtVbfw3YKI=
+			gJtj94xtoTFRFikUpNr0r+bQ6yM=
 			</data>
 			<key>requirement</key>
-			<string>certificate leaf = H"6de7fc5377deac4f5fe21194684f57f553c3592c"</string>
+			<string>(identifier "P") and (certificate root = H"375d88207cd0565735b56fe28259a96c64fcbe13")</string>
 		</dict>
 		<key>MacOS/TGLVA</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			mcCzqpWQD1S1zcQSWq/whahdPnQ=
+			U85FHBUmdK9EzpMQCrlIGyNAk5Y=
 			</data>
 			<key>requirement</key>
-			<string>certificate leaf = H"6de7fc5377deac4f5fe21194684f57f553c3592c"</string>
+			<string>(identifier "TGLVA") and (certificate root = H"375d88207cd0565735b56fe28259a96c64fcbe13")</string>
 		</dict>
 		<key>Resources/Donor/AppleIntelTGLGraphicsVADriver.orig</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			PrGVkdiwDIR3HzBV8zxHZcM5Fr9W6iAyg96eb+Khz/0=
+			AXPRUujuKZPyF45ZGANC9BYpNHFB/yyqeWZ6/c0F7Ps=
 			</data>
 		</dict>
 		<key>Resources/Donor/P</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			r8rXF4RkeR7x0ASfytRqjciwxq9xdsnHDAUko4CHnko=
+			60z621qIWA3WFCGHnLyiagtkbVvyyI9NDWl87hnZ+7s=
 			</data>
 		</dict>
 		<key>Resources/Donor/TGLVA</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			OQmRs6BGfA+YmSuQ4uxksCGLVR0zSPxUzAPfFar0ZQA=
+			5Y3kei69ZaBnOIV5TU9YtEEgYkArJdCMHcYy3qyqJxs=
 			</data>
 		</dict>
 		<key>version.plist</key>
