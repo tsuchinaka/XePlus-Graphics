@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -897,16 +898,16 @@ int iclAdd(uint8_t *buffer, const void *words, uint32_t bytes) {
 	return reinterpret_cast<int (*)(uint8_t *, const void *, uint32_t)>(iclBase + iclAddCommand)(buffer, words, bytes);
 }
 HcpCommand iclPipeMode, iclSurface, iclBsd, iclVp9Bsd;
-Submit iclSubmitOriginal;
+std::atomic<Submit> iclSubmitOriginal {nullptr};
 std::map<void *, void *> twins; // TGL accelerator -> ICL twin
 struct Session {
-	void *icl;
-	bool vp9;
-	uint8_t pool[0x20];
-	void *tglBuffer;
+	void *icl {};
+	bool vp9 {};
+	uint8_t pool[0x20] {};
+	void *tglBuffer {};
 };
-thread_local Session *vp9Session;
-std::map<void *, Session> sessions;
+thread_local std::shared_ptr<Session> vp9Session;
+std::map<void *, std::shared_ptr<Session>> sessions;
 long (*tglFn[16])(void *, void *, void *, void *, void *, void *);
 long (*iclFn[16])(void *, void *, void *, void *, void *, void *);
 
@@ -1025,7 +1026,7 @@ bool iclToGen12(const Submission &sub) {
 		} else return false;
 		i += length;
 	}
-	if (!(pipeMode && control && surface && pba && bitstream && width && width <= 4096)) {
+	if (!(pipeMode && control && surface && pba && bitstream && width && width <= 8192)) {
 		static int logs;
 		if (logs++ < 4) logmsg("VP9 batch check failed: pipe=%d ctrl=%d surf=%d pba=%d bs=%d w=%u n=%u", pipeMode, control, surface, pba, bitstream, width, n);
 		return false;
@@ -1047,12 +1048,18 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 			return 0;
 		}
 	}
-	return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
+	const Submit orig = iclSubmitOriginal.load(std::memory_order_acquire);
+	return orig ? orig(os, cmd, a2, a3, a4, a5) : 0;
 }
 void hookSubmit(uint8_t *os) {
-	if (os && at<Submit>(os, 0x2d0) != iclSubmit && reinterpret_cast<uintptr_t>(at<Submit>(os, 0x2d0)) - iclBase < 0x232000) {
-		if (!iclSubmitOriginal) iclSubmitOriginal = at<Submit>(os, 0x2d0);
-		if (at<Submit>(os, 0x2d0) == iclSubmitOriginal) at<Submit>(os, 0x2d0) = iclSubmit;
+	if (!os) return;
+	auto *slot = reinterpret_cast<Submit *>(os + 0x2d0);
+	const Submit cur = __atomic_load_n(slot, std::memory_order_acquire);
+	if (cur != iclSubmit && reinterpret_cast<uintptr_t>(cur) - iclBase < 0x232000) {
+		Submit expected = nullptr;
+		if (!iclSubmitOriginal.compare_exchange_strong(expected, cur, std::memory_order_acq_rel))
+			expected = iclSubmitOriginal.load(std::memory_order_acquire);
+		if (cur == expected) __atomic_store_n(slot, iclSubmit, std::memory_order_release);
 	}
 }
 
@@ -1107,17 +1114,17 @@ bool loadIcl() {
 
 // Session routing (VP9 sessions use the ICL twin).
 void forwardImpl(int I, void *self, void *a, void *b, void *c, void *d, void *e, long *resultOut) {
-	void *icl = nullptr;
+	std::shared_ptr<Session> active;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = sessions.find(self);
-		if (it != sessions.end() && it->second.vp9) {
-			icl = it->second.icl;
-			vp9Session = &it->second;
-		}
+		if (it != sessions.end() && it->second && it->second->vp9)
+			active = it->second;
 	}
-	const long result = icl ? iclFn[I](icl, a, b, c, d, e) : tglFn[I](self, a, b, c, d, e);
-	vp9Session = nullptr;
+	auto prev = std::move(vp9Session);
+	vp9Session = active;
+	const long result = active ? iclFn[I](active->icl, a, b, c, d, e) : tglFn[I](self, a, b, c, d, e);
+	vp9Session = std::move(prev);
 	*resultOut = result;
 }
 template <int I> long forward(void *self, void *a, void *b, void *c, void *d, void *e) {
@@ -1145,8 +1152,10 @@ long createSession(void *out, void *input, void *b, void *c, void *d, void *e) {
 		logmsg("ICL session failed %ld", iclResult);
 		return result;
 	}
+	auto s = std::make_shared<Session>();
+	s->icl = icl;
 	std::lock_guard<std::mutex> guard(lock);
-	sessions[*static_cast<void **>(out)] = {icl};
+	sessions[*static_cast<void **>(out)] = std::move(s);
 	return result;
 }
 long allocatePool(void *self, void *input, void *b, void *c, void *d, void *e) {
@@ -1155,41 +1164,41 @@ long allocatePool(void *self, void *input, void *b, void *c, void *d, void *e) {
 	if (result || !in || at<uint32_t>(in, 0) || at<uint32_t>(in, 0x14) != 1 || !at<void **>(in, 0x18)) return result;
 	std::lock_guard<std::mutex> guard(lock);
 	auto it = sessions.find(self);
-	if (it != sessions.end()) {
-		memcpy(it->second.pool, in, sizeof(it->second.pool));
-		it->second.tglBuffer = at<void **>(in, 0x18)[0];
+	if (it != sessions.end() && it->second) {
+		memcpy(it->second->pool, in, sizeof(it->second->pool));
+		it->second->tglBuffer = at<void **>(in, 0x18)[0];
 	}
 	return result;
 }
 long destroySession(void *self, void *a, void *b, void *c, void *d, void *e) {
-	Session session {};
+	std::shared_ptr<Session> session;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = sessions.find(self);
 		if (it != sessions.end()) {
-			session = it->second;
+			session = std::move(it->second);
 			sessions.erase(it);
 		}
 	}
 	long result = tglFn[1](self, a, b, c, d, e);
-	if (session.icl) {
-		if (session.vp9) at<void *>(static_cast<uint8_t *>(session.icl), 0x90) = nullptr;
-		const long iclResult = iclFn[1](session.icl, a, b, c, d, e);
-		if (session.vp9) result = iclResult;
+	if (session && session->icl) {
+		if (session->vp9) at<void *>(static_cast<uint8_t *>(session->icl), 0x90) = nullptr;
+		const long iclResult = iclFn[1](session->icl, a, b, c, d, e);
+		if (session->vp9) result = iclResult;
 	}
 	return result;
 }
 long freePool(void *self, void *type, void *b, void *c, void *d, void *e) {
-	void *icl = nullptr;
+	std::shared_ptr<Session> session;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = sessions.find(self);
-		if (it != sessions.end() && it->second.vp9) icl = it->second.icl;
+		if (it != sessions.end() && it->second && it->second->vp9) session = it->second;
 	}
-	if (!icl) return tglFn[6](self, type, b, c, d, e);
+	if (!session || !session->icl) return tglFn[6](self, type, b, c, d, e);
 	const bool bitstream = !static_cast<uint32_t>(reinterpret_cast<uintptr_t>(type));
-	if (bitstream) at<void *>(static_cast<uint8_t *>(icl), 0x90) = nullptr;
-	const long result = iclFn[6](icl, type, b, c, d, e);
+	if (bitstream) at<void *>(static_cast<uint8_t *>(session->icl), 0x90) = nullptr;
+	const long result = iclFn[6](session->icl, type, b, c, d, e);
 	if (bitstream) tglFn[6](self, type, b, c, d, e);
 	return result;
 }
@@ -1199,20 +1208,26 @@ long createAccelerators(void *self, void *requests, void *b, void *c, void *d, v
 	for (uint32_t i = 0; list && i < at<uint32_t>(list, 0); i++)
 		for (auto *r = at<uint8_t **>(list, 8)[i]; r; r = at<uint8_t *>(r, 0x38))
 			vp9 |= at<uint32_t>(r, 0) == 1 && at<uint64_t>(r, 8) == 0x1000;
-	Session *session = nullptr;
+	std::shared_ptr<Session> session;
+	uint32_t poolBytes = 0;
+	void *tglBuf = nullptr;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = sessions.find(self);
-		if (vp9 && it != sessions.end() && it->second.tglBuffer) session = &it->second;
+		if (vp9 && it != sessions.end() && it->second && it->second->tglBuffer) {
+			session = it->second;
+			poolBytes = static_cast<uint32_t>(round_page(at<uint32_t>(session->pool, 8)));
+			tglBuf = session->tglBuffer;
+		}
 	}
 	if (!session) return tglFn[2](self, requests, b, c, d, e);
 	auto *pool = static_cast<uint8_t *>(session->icl) + 0x80;
 	reinterpret_cast<int (*)(uint8_t *)>(iclBase + iclPoolInit)(pool);
 	at<uint32_t>(pool, 4) = 1;
-	at<uint32_t>(pool, 8) = static_cast<uint32_t>(round_page(at<uint32_t>(session->pool, 8)));
-	at<void *>(pool, 0x10) = session->tglBuffer;
+	at<uint32_t>(pool, 8) = poolBytes;
+	at<void *>(pool, 0x10) = tglBuf;
 	const int result = reinterpret_cast<int (*)(void *, uint8_t *, uint32_t)>(iclBase + iclPoolWrap)(at<void *>(static_cast<uint8_t *>(session->icl), 0x38),
-	                                                                                                pool + 0x10, at<uint32_t>(pool, 8));
+	                                                                                                pool + 0x10, poolBytes);
 	if (result) {
 		logmsg("ICL bitstream pool failed %d", result);
 		return result;
