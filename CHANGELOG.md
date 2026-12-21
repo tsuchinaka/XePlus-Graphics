@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+## 0.0.5
+
+Use with XePlus 0.0.5 (0.0.4+ compatible).
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
+### Highlights
+
+- **Hardened VP9 multi-session decode (up to 8K):** updated `va-compat` and `media-compat` multi-session adapter handling and aligned Gen12 AV1 AVP filter defaults.
+- **Async Metal render PSO overhaul (`mtl-compat`):** fixed priority inversion, unified the async render and compute/sync-render compile budget, switched waits to `dispatch_group_t`, added `skip` mode and per-encoder PSO state deduplication, and added a byte-budgeted IOSurface texture cache.
+
 ### Changed
 
+- `extras/va-compat`, `extras/media-compat`: harden VP9 multi-session adapter up to 8K and align Gen12 AV1 AVP filter defaults (`c802911`).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: dispatch queued async render PSO submissions onto a `QOS_CLASS_USER_INITIATED` concurrent queue (avoiding `QOS_CLASS_UTILITY` starvation and XPC QoS downgrades under load), unify async render and compute/sync-render concurrency under one `hw.physicalcpu` in-flight budget, and promote/start still-queued pending PSOs immediately on a waiter's thread when needed.
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: add opt-in `WXEG4_PSO_ASYNC_MODE=skip` (non-blocking at `setRenderPipelineState:`; skips draws using not-yet-compiled PSOs until ready, with draw wrappers installed only in `skip` mode).
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: add per-encoder `setRenderPipelineState:` deduplication (16-slot locked table cleared on `endEncoding`; disable with `WXEG4_STATE_DEDUP=0`).
