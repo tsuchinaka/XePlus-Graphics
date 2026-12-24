@@ -2,6 +2,8 @@
 
 # XePlus-Graphics
 
+[![Donate with Airtm](https://img.shields.io/badge/Donate-Airtm-0A66FF?style=for-the-badge)](https://airtm.me/tsuchinaka)
+
 Companion graphics repo for [XePlus](https://github.com/tsuchinaka/XePlus) (`v0.0.5`), forked from [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics) (`v0.4.6` base, released as **XePlus-Graphics `0.0.5`**). Installs under `/Library` and rebuilds AuxKC without touching the System volume or snapshots.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
