@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.0.6
+
+Use with XePlus 0.0.6 (0.0.4+ compatible).
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
+The package installs the same drivers as 0.0.5. The changes below are in the optional `extras/mtl-compat` shim, which you build, sign and install yourself.
+
 ### Added
 
 - `extras/mtl-compat/wxeg4_mtl_compat.m`: add a `newTextureViewWithDescriptor:` adapter on `MTLIGAccelTexture` for macOS 26 SDK clients, mapping the public descriptor fields to the working legacy swizzle selector and returning `nil` instead of throwing for malformed or incompatible requests.
